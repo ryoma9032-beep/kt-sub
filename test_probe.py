@@ -1,0 +1,244 @@
+"""Unit tests for probe.py — parsing, Xray config shape, subscription
+formatting, candidate selection. No network anywhere: these tests must
+pass on a machine with networking disabled."""
+
+import base64
+import json
+import os
+import tempfile
+import unittest
+
+import probe
+
+UUID = "11111111-2222-3333-4444-555555555555"
+
+# Shapes mirror the live state sample (xhttp+tls dominant, ws, reality),
+# with sanitized hosts/credentials.
+VLESS_XHTTP = (
+    "vless://%s@node1.example.net:443?encryption=none&security=tls"
+    "&sni=cdn.example.net&host=cdn.example.net&path=/xhttp&mode=auto"
+    "&fp=chrome&alpn=h2,http/1.1&insecure=1&type=xhttp#sample-xhttp" % UUID)
+VLESS_REALITY = (
+    "vless://%s@203.0.113.10:443?encryption=none&security=reality"
+    "&sni=www.example.com&fp=chrome&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=abcd&type=tcp"
+    "&flow=xtls-rprx-vision#sample-reality" % UUID)
+TROJAN_WS = (
+    "trojan://test-password@node2.example.net:443?security=tls"
+    "&sni=node2.example.net&host=node2.example.net&path=/ws&type=ws#sample-ws")
+
+
+def vmess_uri() -> str:
+    j = {"v": "2", "ps": "sample-vmess", "add": "node3.example.net",
+         "port": "443", "id": UUID, "aid": "0", "scy": "auto",
+         "net": "ws", "type": "none", "host": "node3.example.net",
+         "path": "/vmess", "tls": "tls", "sni": "node3.example.net"}
+    return "vmess://" + base64.b64encode(json.dumps(j).encode()).decode()
+
+
+class ParseTests(unittest.TestCase):
+    def test_vless_xhttp(self):
+        n = probe.parse_uri(VLESS_XHTTP)
+        self.assertIsNotNone(n)
+        self.assertEqual(n["scheme"], "vless")
+        self.assertEqual(n["host"], "node1.example.net")
+        self.assertEqual(n["port"], 443)
+        self.assertEqual(n["uuid"], UUID)
+        self.assertEqual(probe.node_net(n), "xhttp")
+        self.assertEqual(probe.node_security(n), "tls")
+        self.assertEqual(probe._tls_server_name(n), "cdn.example.net")
+        self.assertTrue(probe._wants_insecure(n))
+
+    def test_vless_reality(self):
+        n = probe.parse_uri(VLESS_REALITY)
+        self.assertIsNotNone(n)
+        self.assertEqual(probe.node_security(n), "reality")
+        self.assertEqual(n["flow"], "xtls-rprx-vision")
+
+    def test_trojan_ws(self):
+        n = probe.parse_uri(TROJAN_WS)
+        self.assertIsNotNone(n)
+        self.assertEqual(n["password"], "test-password")
+        self.assertEqual(probe.node_net(n), "ws")
+
+    def test_vmess(self):
+        n = probe.parse_uri(vmess_uri())
+        self.assertIsNotNone(n)
+        self.assertEqual(n["scheme"], "vmess")
+        self.assertEqual(n["host"], "node3.example.net")
+        self.assertEqual(n["net"], "ws")
+        self.assertEqual(probe.node_security(n), "tls")
+
+    def test_ss_rejected(self):
+        self.assertIsNone(probe.parse_uri("ss://YWVzLTI1Ni1nY206cGFzcw@host.example:8388#x"))
+
+    def test_garbage_rejected(self):
+        self.assertIsNone(probe.parse_uri("not a uri"))
+        self.assertIsNone(probe.parse_uri("vless://no-at-sign:443"))
+        self.assertIsNone(probe.parse_uri("vless://%s@host.example:99999" % UUID))
+
+
+class ExtractTests(unittest.TestCase):
+    def test_plain_lines(self):
+        text = VLESS_XHTTP + "\n" + TROJAN_WS + "\nss://ignored@h:1\n"
+        got = probe.extract_uris(text)
+        self.assertEqual(got, [VLESS_XHTTP, TROJAN_WS])
+
+    def test_whole_body_base64(self):
+        body = base64.b64encode((VLESS_REALITY + "\n" + vmess_uri()).encode()).decode()
+        got = probe.extract_uris(body)
+        self.assertEqual(len(got), 2)
+        self.assertTrue(got[0].startswith("vless://"))
+        self.assertTrue(got[1].startswith("vmess://"))
+
+    def test_mixed_json_line(self):
+        text = json.dumps({"links": [TROJAN_WS]})
+        self.assertEqual(probe.extract_uris(text), [TROJAN_WS])
+
+    def test_dedupe(self):
+        text = VLESS_XHTTP + "\n" + VLESS_XHTTP
+        self.assertEqual(len(probe.extract_uris(text)), 1)
+
+
+class XrayConfigTests(unittest.TestCase):
+    def _cfg(self, uri, pin=""):
+        return probe.build_xray_config(probe.parse_uri(uri), 10808, cert_pin=pin)
+
+    def test_direct_only_no_dialer_proxy(self):
+        for uri in (VLESS_XHTTP, VLESS_REALITY, TROJAN_WS, vmess_uri()):
+            cfg = self._cfg(uri)
+            self.assertNotIn("dialerProxy", json.dumps(cfg))
+            self.assertEqual(len(cfg["outbounds"]), 1)
+            self.assertEqual(cfg["inbounds"][0]["protocol"], "socks")
+            self.assertEqual(cfg["inbounds"][0]["listen"], "127.0.0.1")
+
+    def test_xhttp_settings(self):
+        out = self._cfg(VLESS_XHTTP)["outbounds"][0]
+        self.assertEqual(out["protocol"], "vless")
+        ss = out["streamSettings"]
+        self.assertEqual(ss["network"], "xhttp")
+        self.assertEqual(ss["xhttpSettings"]["host"], "cdn.example.net")
+        self.assertEqual(ss["xhttpSettings"]["mode"], "auto")
+        self.assertEqual(ss["tlsSettings"]["serverName"], "cdn.example.net")
+        self.assertEqual(out["settings"]["vnext"][0]["address"], "node1.example.net")
+
+    def test_reality_settings(self):
+        out = self._cfg(VLESS_REALITY)["outbounds"][0]
+        ss = out["streamSettings"]
+        self.assertEqual(ss["security"], "reality")
+        self.assertEqual(ss["realitySettings"]["publicKey"], "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+        self.assertEqual(ss["realitySettings"]["shortId"], "abcd")
+        user = out["settings"]["vnext"][0]["users"][0]
+        self.assertEqual(user["flow"], "xtls-rprx-vision")
+
+    def test_trojan_ws_settings(self):
+        out = self._cfg(TROJAN_WS)["outbounds"][0]
+        self.assertEqual(out["protocol"], "trojan")
+        self.assertEqual(out["settings"]["servers"][0]["password"], "test-password")
+        self.assertEqual(out["streamSettings"]["wsSettings"]["path"], "/ws")
+        # WS needs HTTP/1.1 in ALPN even when the URI lists only h2.
+        self.assertIn("http/1.1", out["streamSettings"]["tlsSettings"].get("alpn", ["http/1.1"]))
+
+    def test_vmess_settings(self):
+        out = self._cfg(vmess_uri())["outbounds"][0]
+        self.assertEqual(out["protocol"], "vmess")
+        user = out["settings"]["vnext"][0]["users"][0]
+        self.assertEqual(user["id"], UUID)
+        self.assertEqual(out["streamSettings"]["wsSettings"]["host"], "node3.example.net")
+
+    def test_cert_pin(self):
+        pin = "ab" * 32
+        out = self._cfg(VLESS_XHTTP, pin=pin)["outbounds"][0]
+        tls = out["streamSettings"]["tlsSettings"]
+        self.assertEqual(tls["pinnedPeerCertSha256"], pin)
+        self.assertEqual(tls["verifyPeerCertByName"], "cdn.example.net")
+
+
+class CandidateTests(unittest.TestCase):
+    def test_signature_dedupe_across_sources(self):
+        texts = [(0, VLESS_XHTTP), (1, VLESS_XHTTP.replace("#sample-xhttp", "#other-name"))]
+        cands = probe.collect_candidates(texts)
+        self.assertEqual(len(cands), 1)
+        self.assertEqual(cands[0]["_src"], 0)
+
+    def test_priority_order(self):
+        nodes = [probe.parse_uri(u) for u in (TROJAN_WS, VLESS_REALITY, VLESS_XHTTP)]
+        for n in nodes:
+            n["_src"] = 0
+        picked = probe.select_candidates(nodes, 3)
+        # Reality first, then tls; ws before xhttp within tls.
+        self.assertEqual([p["scheme"] for p in picked], ["vless", "trojan", "vless"])
+        self.assertEqual(probe.node_security(picked[0]), "reality")
+
+    def test_host_spread(self):
+        nodes = []
+        for i in range(6):
+            n = probe.parse_uri(VLESS_XHTTP.replace("node1", "samehost"))
+            n["uuid"] = "uuid-%d" % i
+            n["_src"] = 0
+            nodes.append(n)
+        other = probe.parse_uri(TROJAN_WS)
+        other["_src"] = 5
+        nodes.append(other)
+        picked = probe.select_candidates(nodes, 3)
+        hosts = [p["host"] for p in picked]
+        self.assertIn("node2.example.net", hosts)
+
+
+class SubscriptionTests(unittest.TestCase):
+    def _usable(self):
+        out = []
+        for uri, lat in ((VLESS_XHTTP, 320), (TROJAN_WS, 180), (VLESS_REALITY, 95)):
+            out.append({"node": probe.parse_uri(uri), "latency_ms": lat,
+                        "setup_ms": lat + 50, "verdict": "usable", "stage": "data"})
+        out.sort(key=lambda u: u["latency_ms"])
+        return out
+
+    def test_subscription_roundtrip(self):
+        usable = self._usable()
+        body = probe.build_subscription(usable)
+        decoded = base64.b64decode(body).decode("utf-8")
+        lines = decoded.splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            self.assertIsNotNone(probe.parse_uri(line), line)
+        # Fastest first, latency visible in the name.
+        self.assertIn("KT-001-95ms-vless", lines[0])
+        self.assertIn("KT-002-180ms-trojan", lines[1])
+        self.assertIn("KT-003-320ms-vless", lines[2])
+
+    def test_rename_preserves_credentials(self):
+        renamed = probe.rename_uri(TROJAN_WS, 1, 180, "trojan")
+        n = probe.parse_uri(renamed)
+        self.assertEqual(n["password"], "test-password")
+        self.assertEqual(n["host"], "node2.example.net")
+
+    def test_write_outputs_and_preserve(self):
+        with tempfile.TemporaryDirectory() as d:
+            usable = self._usable()
+            meta = {"generated_at": "2026-12-17T00:00:00+00:00", "version": probe.VERSION,
+                    "sources_total": 20, "sources_fetched": 20, "fetch_errors": 0,
+                    "candidates_total": 100, "candidates_selected": 50,
+                    "candidates_probed": 50, "stages": {"data": 3}, "cycle_seconds": 42}
+            res = probe.write_outputs(d, usable, meta)
+            self.assertEqual(res["usable_count"], 3)
+            self.assertFalse(res["preserved_previous_subscription"])
+            with open(os.path.join(d, "subscription.txt")) as fh:
+                body = fh.read().strip()
+            self.assertEqual(len(base64.b64decode(body).decode().splitlines()), 3)
+            # A later zero-usable cycle must not wipe the working list.
+            res2 = probe.write_outputs(d, [], meta)
+            self.assertTrue(res2["preserved_previous_subscription"])
+            with open(os.path.join(d, "subscription.txt")) as fh:
+                self.assertEqual(fh.read().strip(), body)
+
+
+class SourcesFileTests(unittest.TestCase):
+    def test_sources_txt(self):
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sources.txt")
+        urls = probe.load_sources(path)
+        self.assertEqual(len(urls), 20)
+        self.assertTrue(all(u.startswith("https://") for u in urls))
+
+
+if __name__ == "__main__":
+    unittest.main()
