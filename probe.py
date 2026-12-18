@@ -157,6 +157,58 @@ def node_security(node: dict) -> str:
         "security", "tls" if node.get("scheme") == "trojan" else "none")
 
 
+# Cloudflare published ranges: a TLS node on a CDN-style transport whose
+# address resolves into these ranges can have its address swapped for any
+# other Cloudflare edge IP while SNI/Host stay pinned. The app reads the
+# ⚡ name prefix as "address-changeable", so the fallback must mark it the
+# same way the primary publisher does.
+_CF_NETWORKS = [ipaddress.ip_network(c) for c in (
+    "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13",
+    "104.24.0.0/14", "108.162.192.0/18", "131.0.72.0/22", "141.101.64.0/18",
+    "162.158.0.0/15", "172.64.0.0/13", "173.245.48.0/20", "188.114.96.0/20",
+    "190.93.240.0/20", "197.234.240.0/22", "198.41.128.0/17",
+    "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32",
+    "2405:8100::/32", "2a06:98c0::/29", "2c0f:f248::/32",
+)]
+_CDN_TRANSPORTS = {"ws", "xhttp", "grpc", "httpupgrade", "h2", "http"}
+_resolve_cache: dict = {}
+
+
+def _resolve_ips(host: str) -> List[str]:
+    host = host.strip("[]")
+    if host in _resolve_cache:
+        return _resolve_cache[host]
+    ips: List[str] = []
+    if _is_ip_literal(host):
+        ips = [host]
+    else:
+        try:
+            for info in socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP):
+                ips.append(info[4][0])
+        except (socket.gaierror, UnicodeError, ValueError):
+            ips = []
+    _resolve_cache[host] = ips
+    return ips
+
+
+def address_changeable(node: dict, resolve=None) -> bool:
+    """⚡ rule, mirroring the primary publisher: TLS + CDN-style transport
+    + address resolving into Cloudflare ranges. No resolution proof, no ⚡."""
+    if node_security(node) != "tls":
+        return False
+    if node_net(node) not in _CDN_TRANSPORTS:
+        return False
+    resolver = resolve or _resolve_ips
+    for raw in resolver(node.get("host", "")):
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if any(ip in net for net in _CF_NETWORKS):
+            return True
+    return False
+
+
 def _stream_settings(node: dict, cert_pin: str = "") -> dict:
     """Build Xray streamSettings from parsed transport/security fields.
 
@@ -592,25 +644,53 @@ def probe_node(node: dict, xray_bin: str, timeout: float,
 # --------------------------------------------------------------------------- output
 
 
-def rename_uri(uri: str, rank: int, latency_ms: int, scheme: str) -> str:
+def display_name(node: dict, rank: int, latency_ms: int, resolve=None) -> str:
+    """Primary-publisher name shape: [⚡ ]KT {scheme} {rank} {lat:.1f}s.
+    ⚡ marks an address-changeable (Cloudflare-fronted) node; the app
+    keys its address-change feature off that prefix."""
+    prefix = "⚡ " if address_changeable(node, resolve=resolve) else ""
+    return "%sKT %s %d %.1fs" % (prefix, node["scheme"], rank, latency_ms / 1000.0)
+
+
+def rename_uri(node: dict, rank: int, latency_ms: int, resolve=None) -> str:
+    name = display_name(node, rank, latency_ms, resolve=resolve)
+    uri = node["uri"]
+    if node["scheme"] == "vmess":
+        # vmess names live in the ps field inside the base64 JSON.
+        raw = uri[len("vmess://"):].split("#", 1)[0]
+        raw += "=" * (-len(raw) % 4)
+        obj = json.loads(base64.b64decode(raw).decode("utf-8"))
+        obj["ps"] = name
+        return "vmess://" + base64.b64encode(
+            json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
     base = uri.split("#", 1)[0]
-    name = "KT-%03d-%dms-%s" % (rank, latency_ms, scheme)
     return base + "#" + urllib.parse.quote(name)
 
 
-def build_subscription(usable: List[dict]) -> str:
+def _ranked(usable: List[dict]):
+    """(entry, per-scheme rank) pairs, fastest first."""
+    counters: dict = {}
+    out = []
+    for u in usable:
+        scheme = u["node"]["scheme"]
+        counters[scheme] = counters.get(scheme, 0) + 1
+        out.append((u, counters[scheme]))
+    return out
+
+
+def build_subscription(usable: List[dict], resolve=None) -> str:
     """Base64 subscription body: renamed URIs, fastest first."""
-    lines = [rename_uri(u["node"]["uri"], i + 1, u["latency_ms"], u["node"]["scheme"])
-             for i, u in enumerate(usable)]
+    lines = [rename_uri(u["node"], rank, u["latency_ms"], resolve=resolve)
+             for u, rank in _ranked(usable)]
     return base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
 
 
-def write_outputs(out_dir: str, usable: List[dict], meta: dict) -> dict:
+def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) -> dict:
     os.makedirs(out_dir, exist_ok=True)
     sub_path = os.path.join(out_dir, "subscription.txt")
     preserved = False
     if usable:
-        body = build_subscription(usable)
+        body = build_subscription(usable, resolve=resolve)
         with open(sub_path, "w", encoding="utf-8") as fh:
             fh.write(body + "\n")
     else:
@@ -628,16 +708,17 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict) -> dict:
     results["usable_count"] = len(usable)
     results["preserved_previous_subscription"] = preserved
     results["nodes"] = [
-        {"rank": i + 1,
+        {"rank": rank,
          "scheme": u["node"]["scheme"],
          "host": u["node"]["host"],
          "port": u["node"]["port"],
          "latency_ms": u["latency_ms"],
          "setup_ms": u.get("setup_ms"),
          "cert_pin": bool(u.get("cert_pin")),
+         "cdn": 1 if address_changeable(u["node"], resolve=resolve) else 0,
          "fingerprint": fingerprint(u["node"]["uri"]),
-         "uri": rename_uri(u["node"]["uri"], i + 1, u["latency_ms"], u["node"]["scheme"])}
-        for i, u in enumerate(usable)]
+         "uri": rename_uri(u["node"], rank, u["latency_ms"], resolve=resolve)}
+        for u, rank in _ranked(usable)]
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump(results, fh, ensure_ascii=False, indent=1)
     return results

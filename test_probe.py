@@ -195,22 +195,45 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_subscription_roundtrip(self):
         usable = self._usable()
-        body = probe.build_subscription(usable)
+        body = probe.build_subscription(usable, resolve=lambda h: [])
         decoded = base64.b64decode(body).decode("utf-8")
         lines = decoded.splitlines()
         self.assertEqual(len(lines), 3)
         for line in lines:
             self.assertIsNotNone(probe.parse_uri(line), line)
-        # Fastest first, latency visible in the name.
-        self.assertIn("KT-001-95ms-vless", lines[0])
-        self.assertIn("KT-002-180ms-trojan", lines[1])
-        self.assertIn("KT-003-320ms-vless", lines[2])
+        # Fastest first, primary name shape, per-scheme rank, latency in s.
+        self.assertIn("KT%20vless%201%200.1s", lines[0])
+        self.assertIn("KT%20trojan%201%200.2s", lines[1])
+        self.assertIn("KT%20vless%202%200.3s", lines[2])
 
     def test_rename_preserves_credentials(self):
-        renamed = probe.rename_uri(TROJAN_WS, 1, 180, "trojan")
+        node = probe.parse_uri(TROJAN_WS)
+        renamed = probe.rename_uri(node, 1, 180, resolve=lambda h: [])
         n = probe.parse_uri(renamed)
         self.assertEqual(n["password"], "test-password")
         self.assertEqual(n["host"], "node2.example.net")
+
+    def test_zap_marks_cloudflare_fronted(self):
+        cf = lambda h: ["104.20.41.120"]          # inside 104.16.0.0/13
+        plain = lambda h: ["203.0.113.10"]        # TEST-NET, never CF
+        xhttp = probe.parse_uri(VLESS_XHTTP)      # tls + xhttp
+        self.assertTrue(probe.address_changeable(xhttp, resolve=cf))
+        self.assertFalse(probe.address_changeable(xhttp, resolve=plain))
+        self.assertFalse(probe.address_changeable(xhttp, resolve=lambda h: []))
+        reality = probe.parse_uri(VLESS_REALITY)  # reality + tcp: never ⚡
+        self.assertFalse(probe.address_changeable(reality, resolve=cf))
+        name = probe.display_name(xhttp, 7, 1400, resolve=cf)
+        self.assertEqual(name, "⚡ KT vless 7 1.4s")
+        self.assertEqual(probe.display_name(xhttp, 7, 1400, resolve=plain),
+                         "KT vless 7 1.4s")
+
+    def test_vmess_name_goes_in_ps(self):
+        node = probe.parse_uri(vmess_uri())       # ws + tls
+        renamed = probe.rename_uri(node, 3, 900, resolve=lambda h: ["104.20.41.120"])
+        obj = json.loads(base64.b64decode(renamed[len("vmess://"):]).decode())
+        self.assertEqual(obj["ps"], "⚡ KT vmess 3 0.9s")
+        self.assertEqual(obj["id"], UUID)
+        self.assertIsNotNone(probe.parse_uri(renamed))
 
     def test_write_outputs_and_preserve(self):
         with tempfile.TemporaryDirectory() as d:
@@ -219,7 +242,7 @@ class SubscriptionTests(unittest.TestCase):
                     "sources_total": 20, "sources_fetched": 20, "fetch_errors": 0,
                     "candidates_total": 100, "candidates_selected": 50,
                     "candidates_probed": 50, "stages": {"data": 3}, "cycle_seconds": 42}
-            res = probe.write_outputs(d, usable, meta)
+            res = probe.write_outputs(d, usable, meta, resolve=lambda h: [])
             self.assertEqual(res["usable_count"], 3)
             self.assertFalse(res["preserved_previous_subscription"])
             with open(os.path.join(d, "subscription.txt")) as fh:
