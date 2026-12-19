@@ -223,7 +223,7 @@ class SubscriptionTests(unittest.TestCase):
         reality = probe.parse_uri(VLESS_REALITY)  # reality + tcp: never ⚡
         self.assertFalse(probe.address_changeable(reality, resolve=cf))
         name = probe.display_name(xhttp, 7, 1400, resolve=cf)
-        self.assertEqual(name, "⚡ KT vless 7 1.4s")
+        self.assertEqual(name, "\u200e⚡ KT vless 7 1.4s")
         self.assertEqual(probe.display_name(xhttp, 7, 1400, resolve=plain),
                          "KT vless 7 1.4s")
 
@@ -231,7 +231,7 @@ class SubscriptionTests(unittest.TestCase):
         node = probe.parse_uri(vmess_uri())       # ws + tls
         renamed = probe.rename_uri(node, 3, 900, resolve=lambda h: ["104.20.41.120"])
         obj = json.loads(base64.b64decode(renamed[len("vmess://"):]).decode())
-        self.assertEqual(obj["ps"], "⚡ KT vmess 3 0.9s")
+        self.assertEqual(obj["ps"], "\u200e⚡ KT vmess 3 0.9s")
         self.assertEqual(obj["id"], UUID)
         self.assertIsNotNone(probe.parse_uri(renamed))
 
@@ -253,6 +253,76 @@ class SubscriptionTests(unittest.TestCase):
             self.assertTrue(res2["preserved_previous_subscription"])
             with open(os.path.join(d, "subscription.txt")) as fh:
                 self.assertEqual(fh.read().strip(), body)
+
+
+class FallbackZapRegressionTests(unittest.TestCase):
+    """2026-12-19 defect: fallback published 242 usable with zero ⚡ and
+    zero vmess because selection filled the whole cap with reality
+    nodes, so TLS/vmess candidates were never probed."""
+
+    def _node(self, uri, src=0):
+        n = probe.parse_uri(uri)
+        n["_src"] = src
+        return n
+
+    def test_selection_never_starves_tls_or_vmess(self):
+        nodes = []
+        for i in range(300):  # reality flood across many hosts
+            nodes.append(self._node(VLESS_REALITY.replace("node1", "r%d" % i)))
+        for i in range(60):   # tls + xhttp (⚡-eligible class)
+            nodes.append(self._node(VLESS_XHTTP.replace("node1", "x%d" % i)))
+        for i in range(40):   # vmess ws + tls
+            j = {"v": "2", "ps": "v%d" % i, "add": "v%d.example.net" % i,
+                 "port": "443", "id": UUID, "aid": "0", "net": "ws",
+                 "type": "none", "host": "v%d.example.net" % i,
+                 "path": "/vmess", "tls": "tls", "sni": "v%d.example.net" % i}
+            nodes.append(self._node(
+                "vmess://" + base64.b64encode(json.dumps(j).encode()).decode()))
+        picked = probe.select_candidates(nodes, 100)
+        self.assertEqual(len(picked), 100)
+        zap_class = [n for n in picked
+                     if probe.node_security(n) == "tls"
+                     and probe.node_net(n) in probe._CDN_TRANSPORTS]
+        vmess = [n for n in picked if n["scheme"] == "vmess"]
+        reality = [n for n in picked if probe.node_security(n) == "reality"]
+        self.assertGreaterEqual(len(zap_class), 40)
+        self.assertGreaterEqual(len(vmess), 10)
+        self.assertLessEqual(len(reality), 40)
+
+    def test_zap_is_literal_in_fragment(self):
+        node = probe.parse_uri(VLESS_XHTTP)
+        renamed = probe.rename_uri(node, 1, 500, resolve=lambda h: ["104.20.41.120"])
+        self.assertIn("⚡", renamed)
+        self.assertNotIn("%E2%9A%A1", renamed.upper().replace("⚡", ""))
+
+    def test_zap_via_front_host_param(self):
+        # Address is a non-CF domain; the WS Host is CF-fronted.
+        uri = ("vless://%s@clean.example.net:443?security=tls&type=ws"
+               "&host=front.example.net&path=%%2Fws&sni=front.example.net#n" % UUID)
+        node = probe.parse_uri(uri)
+        resolve = lambda h: ["104.20.41.120"] if h == "front.example.net" else ["203.0.113.10"]
+        self.assertTrue(probe.address_changeable(node, resolve=resolve))
+
+    def test_identity_propagation(self):
+        a = probe.parse_uri(VLESS_XHTTP)
+        b = probe.parse_uri(VLESS_XHTTP.replace("node1", "mirror9"))
+        usable = [{"node": a, "latency_ms": 100}, {"node": b, "latency_ms": 200}]
+        resolve = lambda h: ["104.20.41.120"] if "node1" in h else ["203.0.113.10"]
+        flags = probe.mark_cdn(usable, resolve=resolve)
+        self.assertEqual(flags, [True, True])
+
+    def test_results_carry_cdn_count(self):
+        with tempfile.TemporaryDirectory() as d:
+            usable = [{"node": probe.parse_uri(VLESS_XHTTP), "latency_ms": 100,
+                       "setup_ms": 150, "verdict": "usable", "stage": "data"},
+                      {"node": probe.parse_uri(VLESS_REALITY), "latency_ms": 90,
+                       "setup_ms": 120, "verdict": "usable", "stage": "data"}]
+            res = probe.write_outputs(d, usable, {}, resolve=lambda h: ["104.20.41.120"])
+            self.assertEqual(res["cdn_count"], 1)
+            self.assertEqual(res["usable_by_scheme"], {"vless": 2})
+            body = open(os.path.join(d, "subscription.txt")).read().strip()
+            plain = base64.b64decode(body).decode("utf-8")
+            self.assertIn("⚡", plain)
 
 
 class SourcesFileTests(unittest.TestCase):

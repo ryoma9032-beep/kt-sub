@@ -41,7 +41,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 ACTIVE_SCHEMES = ("vless", "vmess", "trojan")
 TEST_HOST = "cp.cloudflare.com"
 TEST_PORT = 80
@@ -191,22 +191,64 @@ def _resolve_ips(host: str) -> List[str]:
     return ips
 
 
+def _front_hosts(node: dict) -> List[str]:
+    """Hosts whose Cloudflare-fronting makes the address swappable: the
+    dial address itself, plus the front host Cloudflare routes by (the
+    WS/HTTP Host header, else the TLS SNI). The primary publisher checks
+    the front host first; checking only the address misses nodes whose
+    address is a clean-IP domain while the Host is CF-fronted."""
+    hosts: List[str] = []
+    def add(h: str) -> None:
+        h = (h or "").strip().strip("[]")
+        if h and h not in hosts:
+            hosts.append(h)
+    if node.get("scheme") == "vmess":
+        add(node.get("ws_host", ""))
+        add(node.get("sni", ""))
+    else:
+        params = node.get("params") or {}
+        add(params.get("host", ""))
+        add(params.get("sni", ""))
+    add(node.get("host", ""))
+    return hosts
+
+
 def address_changeable(node: dict, resolve=None) -> bool:
     """⚡ rule, mirroring the primary publisher: TLS + CDN-style transport
-    + address resolving into Cloudflare ranges. No resolution proof, no ⚡."""
+    + front host or address resolving into Cloudflare ranges. Resolution
+    into published CF ranges is the proof; no proof, no ⚡."""
     if node_security(node) != "tls":
         return False
     if node_net(node) not in _CDN_TRANSPORTS:
         return False
     resolver = resolve or _resolve_ips
-    for raw in resolver(node.get("host", "")):
-        try:
-            ip = ipaddress.ip_address(raw)
-        except ValueError:
-            continue
-        if any(ip in net for net in _CF_NETWORKS):
-            return True
+    for host in _front_hosts(node):
+        for raw in resolver(host):
+            try:
+                ip = ipaddress.ip_address(raw)
+            except ValueError:
+                continue
+            if any(ip in net for net in _CF_NETWORKS):
+                return True
     return False
+
+
+def _identity(node: dict) -> Tuple[str, str]:
+    """Server identity for ⚡ propagation: credential + path. Copies of
+    one server republished on different addresses share
+    address-changeability (primary-publisher parity)."""
+    cred = node.get("uuid") or node.get("password") or ""
+    params = node.get("params") or {}
+    path = params.get("path", "") or node.get("path", "")
+    return (cred, path)
+
+
+def mark_cdn(usable: List[dict], resolve=None) -> List[bool]:
+    """Per-entry ⚡ flags with identity propagation: if any copy of a
+    server identity is CF-proven, every copy is address-changeable."""
+    flags = [address_changeable(u["node"], resolve=resolve) for u in usable]
+    proven = {_identity(u["node"]) for u, f in zip(usable, flags) if f}
+    return [f or _identity(u["node"]) in proven for u, f in zip(usable, flags)]
 
 
 def _stream_settings(node: dict, cert_pin: str = "") -> dict:
@@ -392,12 +434,11 @@ def probe_priority(node: dict, source_idx: int) -> Tuple[int, int, int, int]:
     return (port_rank, sec_rank, net_rank, source_idx)
 
 
-def select_candidates(nodes: List[dict], cap: int) -> List[dict]:
-    """Priority order with host spread: no single host may fill the batch,
-    so one dead CDN front cannot eat the whole cycle budget."""
-    ordered = sorted(nodes, key=lambda n: probe_priority(n, n.get("_src", 0)))
-    if cap <= 0 or len(ordered) <= cap:
-        return ordered[:cap] if cap > 0 else ordered
+def _host_spread(ordered: List[dict], cap: int) -> List[dict]:
+    """Round-robin across hosts in priority order: no single host may
+    fill the batch, so one dead CDN front cannot eat the cycle budget."""
+    if cap <= 0:
+        return []
     by_host: Dict[str, List[dict]] = {}
     host_order: List[str] = []
     for n in ordered:
@@ -420,6 +461,56 @@ def select_candidates(nodes: List[dict], cap: int) -> List[dict]:
             break
         depth += 1
     return picked
+
+
+def _bucket(node: dict) -> str:
+    """Selection strata. Reality nodes outrank everything in raw
+    priority and number in the thousands across thousands of hosts, so
+    an unstratified host-spread fills the whole cap with reality and
+    TLS/vmess candidates are never probed at all (2026-12-19 fallback
+    runs: 1600/1600 reality selected, zero ⚡, zero vmess published).
+    Quotas guarantee every class is probed every cycle."""
+    sec = node_security(node)
+    if sec == "tls" and node_net(node) in _CDN_TRANSPORTS:
+        return "zap_class"          # ⚡-eligible: TLS + CDN transport
+    if node.get("scheme") == "vmess":
+        return "vmess"
+    if sec == "reality":
+        return "reality"
+    return "rest"
+
+
+_BUCKET_QUOTAS = (("zap_class", 0.45), ("vmess", 0.15),
+                  ("reality", 0.25), ("rest", 0.15))
+
+
+def select_candidates(nodes: List[dict], cap: int) -> List[dict]:
+    """Stratified priority selection with host spread per stratum.
+    Each stratum gets its quota of the cap; unused quota (a stratum
+    with fewer candidates than its share) flows to the remaining
+    strata, then a final global-priority fill tops up to the cap."""
+    ordered = sorted(nodes, key=lambda n: probe_priority(n, n.get("_src", 0)))
+    if cap <= 0:
+        return ordered
+    if len(ordered) <= cap:
+        return ordered
+    buckets: Dict[str, List[dict]] = {}
+    for n in ordered:
+        buckets.setdefault(_bucket(n), []).append(n)
+    picked: List[dict] = []
+    picked_ids = set()
+    for name, share in _BUCKET_QUOTAS:
+        quota = max(1, int(round(cap * share)))
+        for n in _host_spread(buckets.get(name, []), quota):
+            picked.append(n)
+            picked_ids.add(id(n))
+    if len(picked) < cap:  # redistribute unused quota, priority order
+        rest = [n for n in ordered if id(n) not in picked_ids]
+        for n in _host_spread(rest, cap - len(picked)):
+            picked.append(n)
+            picked_ids.add(id(n))
+    picked.sort(key=lambda n: probe_priority(n, n.get("_src", 0)))
+    return picked[:cap]
 
 
 def collect_candidates(source_texts: List[Tuple[int, str]]) -> List[dict]:
@@ -644,16 +735,20 @@ def probe_node(node: dict, xray_bin: str, timeout: float,
 # --------------------------------------------------------------------------- output
 
 
-def display_name(node: dict, rank: int, latency_ms: int, resolve=None) -> str:
+def display_name(node: dict, rank: int, latency_ms: int, resolve=None,
+                 cdn: Optional[bool] = None) -> str:
     """Primary-publisher name shape: [⚡ ]KT {scheme} {rank} {lat:.1f}s.
     ⚡ marks an address-changeable (Cloudflare-fronted) node; the app
     keys its address-change feature off that prefix."""
-    prefix = "⚡ " if address_changeable(node, resolve=resolve) else ""
+    if cdn is None:
+        cdn = address_changeable(node, resolve=resolve)
+    prefix = "\u200e⚡ " if cdn else ""  # LRM first: ⚡ renders left of KT in RTL UIs (Omar 2026-12-19); primary parity
     return "%sKT %s %d %.1fs" % (prefix, node["scheme"], rank, latency_ms / 1000.0)
 
 
-def rename_uri(node: dict, rank: int, latency_ms: int, resolve=None) -> str:
-    name = display_name(node, rank, latency_ms, resolve=resolve)
+def rename_uri(node: dict, rank: int, latency_ms: int, resolve=None,
+               cdn: Optional[bool] = None) -> str:
+    name = display_name(node, rank, latency_ms, resolve=resolve, cdn=cdn)
     uri = node["uri"]
     if node["scheme"] == "vmess":
         # vmess names live in the ps field inside the base64 JSON.
@@ -664,7 +759,11 @@ def rename_uri(node: dict, rank: int, latency_ms: int, resolve=None) -> str:
         return "vmess://" + base64.b64encode(
             json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
     base = uri.split("#", 1)[0]
-    return base + "#" + urllib.parse.quote(name)
+    # Keep ⚡ literal in the fragment (primary-publisher parity):
+    # PhantomTunnel detects address-changeable nodes by the ⚡ character
+    # in the name, and not every parser percent-decodes the fragment
+    # before checking. Only spaces are escaped, for URI safety.
+    return base + "#" + name.replace(" ", "%20")
 
 
 def _ranked(usable: List[dict]):
@@ -678,10 +777,13 @@ def _ranked(usable: List[dict]):
     return out
 
 
-def build_subscription(usable: List[dict], resolve=None) -> str:
+def build_subscription(usable: List[dict], resolve=None,
+                       flags: Optional[List[bool]] = None) -> str:
     """Base64 subscription body: renamed URIs, fastest first."""
-    lines = [rename_uri(u["node"], rank, u["latency_ms"], resolve=resolve)
-             for u, rank in _ranked(usable)]
+    if flags is None:
+        flags = mark_cdn(usable, resolve=resolve)
+    lines = [rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])
+             for i, (u, rank) in enumerate(_ranked(usable))]
     return base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
 
 
@@ -690,7 +792,8 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) ->
     sub_path = os.path.join(out_dir, "subscription.txt")
     preserved = False
     if usable:
-        body = build_subscription(usable, resolve=resolve)
+        body = build_subscription(usable, resolve=resolve,
+                                  flags=mark_cdn(usable, resolve=resolve))
         with open(sub_path, "w", encoding="utf-8") as fh:
             fh.write(body + "\n")
     else:
@@ -704,8 +807,14 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) ->
         else:
             with open(sub_path, "w", encoding="utf-8") as fh:
                 fh.write("")
+    flags = mark_cdn(usable, resolve=resolve)
     results = dict(meta)
     results["usable_count"] = len(usable)
+    results["cdn_count"] = sum(1 for f in flags if f)
+    by_scheme: Dict[str, int] = {}
+    for u in usable:
+        by_scheme[u["node"]["scheme"]] = by_scheme.get(u["node"]["scheme"], 0) + 1
+    results["usable_by_scheme"] = by_scheme
     results["preserved_previous_subscription"] = preserved
     results["nodes"] = [
         {"rank": rank,
@@ -715,10 +824,10 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) ->
          "latency_ms": u["latency_ms"],
          "setup_ms": u.get("setup_ms"),
          "cert_pin": bool(u.get("cert_pin")),
-         "cdn": 1 if address_changeable(u["node"], resolve=resolve) else 0,
+         "cdn": 1 if flags[i] else 0,
          "fingerprint": fingerprint(u["node"]["uri"]),
-         "uri": rename_uri(u["node"], rank, u["latency_ms"], resolve=resolve)}
-        for u, rank in _ranked(usable)]
+         "uri": rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])}
+        for i, (u, rank) in enumerate(_ranked(usable))]
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump(results, fh, ensure_ascii=False, indent=1)
     return results
@@ -818,15 +927,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     usable.sort(key=lambda u: (u["latency_ms"] is None, u["latency_ms"] or 0))
     print("probed: %d, usable: %d, stages: %s" % (probed, len(usable), stages))
 
+    selected_by_security: Dict[str, int] = {}
+    for n in selected:
+        k = node_security(n)
+        selected_by_security[k] = selected_by_security.get(k, 0) + 1
     meta = {"generated_at": generated_at, "version": VERSION,
             "sources_total": len(urls), "sources_fetched": len(texts),
             "fetch_errors": fetch_errors,
             "candidates_total": len(candidates),
             "candidates_selected": len(selected),
+            "selected_by_security": selected_by_security,
             "candidates_probed": probed,
             "stages": stages,
             "cycle_seconds": int(time.time() - cycle_started)}
-    write_outputs(args.out_dir, usable, meta)
+    results = write_outputs(args.out_dir, usable, meta)
+    if usable and results.get("cdn_count", 0) == 0:
+        # Never block publishing data-proven nodes, but make a zero-⚡
+        # cycle impossible to miss (2026-12-19 defect class).
+        print("::warning::usable=%d but cdn_count=0 (no ⚡ nodes); "
+              "selected_by_security=%s usable_by_scheme=%s"
+              % (len(usable), selected_by_security,
+                 results.get("usable_by_scheme")))
     print("wrote subscription.txt + results.json (usable=%d)" % len(usable))
     return 0
 
