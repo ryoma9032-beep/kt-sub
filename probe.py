@@ -6,6 +6,12 @@ probes each candidate with a real Xray data-plane test (an HTTP
 generate_204 request that must traverse the node and come back 204),
 ranks the survivors by measured data latency, and writes:
 
+The ⚡ (address-changeable) mark is earned only by a second data-plane
+test: swap candidates (TLS + CDN transport + Cloudflare-fronted) are
+re-probed with their address replaced by a Cloudflare edge IP while
+SNI/Host/path/credentials stay pinned, and ⚡ survives only where the
+swapped config still returns 204 — the same test the app runs live.
+
   subscription.txt  Base64 body of latency-sorted, renamed URIs
                     (importable directly by PhantomTunnel)
   results.json      cycle details (counts, per-node latency, timestamp)
@@ -41,7 +47,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 ACTIVE_SCHEMES = ("vless", "vmess", "trojan")
 TEST_HOST = "cp.cloudflare.com"
 TEST_PORT = 80
@@ -158,10 +164,14 @@ def node_security(node: dict) -> str:
 
 
 # Cloudflare published ranges: a TLS node on a CDN-style transport whose
-# address resolves into these ranges can have its address swapped for any
-# other Cloudflare edge IP while SNI/Host stay pinned. The app reads the
-# ⚡ name prefix as "address-changeable", so the fallback must mark it the
-# same way the primary publisher does.
+# front host or address resolves into these ranges is a CANDIDATE for
+# address swapping. Candidacy alone no longer earns the ⚡ mark: the app
+# runs its own live address-swap test and rejects candidates whose swap
+# does not actually carry data (Omar's screenshots 2026-12-19: our ⚡70
+# vs the app's 42 passing, vmess 29→4, trojan →0). ⚡ now requires a
+# data-proven swap: the same config with its address replaced by a
+# Cloudflare edge IP (SNI/Host/path/credentials pinned) must still
+# return 204 through Xray. See prove_zap().
 _CF_NETWORKS = [ipaddress.ip_network(c) for c in (
     "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "104.16.0.0/13",
     "104.24.0.0/14", "108.162.192.0/18", "131.0.72.0/22", "141.101.64.0/18",
@@ -214,9 +224,10 @@ def _front_hosts(node: dict) -> List[str]:
 
 
 def address_changeable(node: dict, resolve=None) -> bool:
-    """⚡ rule, mirroring the primary publisher: TLS + CDN-style transport
-    + front host or address resolving into Cloudflare ranges. Resolution
-    into published CF ranges is the proof; no proof, no ⚡."""
+    """Swap CANDIDACY (not the ⚡ mark itself): TLS + CDN-style transport
+    + front host or address resolving into Cloudflare ranges. Candidates
+    earn ⚡ only after prove_zap() shows real data crossing the node
+    with its address swapped to a Cloudflare edge IP."""
     if node_security(node) != "tls":
         return False
     if node_net(node) not in _CDN_TRANSPORTS:
@@ -233,22 +244,150 @@ def address_changeable(node: dict, resolve=None) -> bool:
     return False
 
 
-def _identity(node: dict) -> Tuple[str, str]:
-    """Server identity for ⚡ propagation: credential + path. Copies of
-    one server republished on different addresses share
-    address-changeability (primary-publisher parity)."""
-    cred = node.get("uuid") or node.get("password") or ""
+def swap_identity(node: dict) -> Tuple:
+    """Everything about a node EXCEPT its dial address. Two entries with
+    the same swap identity produce the identical Xray config once their
+    address is replaced by the same Cloudflare IP, so one swap proof
+    covers the whole group — and nothing outside it."""
     params = node.get("params") or {}
-    path = params.get("path", "") or node.get("path", "")
-    return (cred, path)
+    return (node.get("scheme"),
+            node.get("uuid") or node.get("password") or "",
+            node.get("port"),
+            node_net(node),
+            node_security(node),
+            _tls_server_name(node),
+            params.get("host", "") or node.get("ws_host", ""),
+            params.get("path", "") or node.get("path", ""),
+            params.get("serviceName", ""),
+            params.get("flow", ""),
+            params.get("pbk", ""),
+            params.get("sid", ""),
+            node.get("alter_id"),
+            node.get("scy"))
 
 
 def mark_cdn(usable: List[dict], resolve=None) -> List[bool]:
-    """Per-entry ⚡ flags with identity propagation: if any copy of a
-    server identity is CF-proven, every copy is address-changeable."""
-    flags = [address_changeable(u["node"], resolve=resolve) for u in usable]
-    proven = {_identity(u["node"]) for u, f in zip(usable, flags) if f}
-    return [f or _identity(u["node"]) in proven for u, f in zip(usable, flags)]
+    """Per-entry swap-CANDIDATE flags: an entry is a candidate when any
+    member of its swap-identity group is CF-fronted (address_changeable).
+    Candidacy decides who gets swap-probed; it is NOT the ⚡ mark."""
+    indiv = [address_changeable(u["node"], resolve=resolve) for u in usable]
+    cand_groups = {swap_identity(u["node"]) for u, f in zip(usable, indiv) if f}
+    return [swap_identity(u["node"]) in cand_groups for u in usable]
+
+
+# Well-known Cloudflare anycast edge IPs (inside _CF_NETWORKS) used as
+# swap targets — the same set the local variant probe uses, so both
+# publishers prove the same thing.
+SWAP_IPS = ("104.16.132.229", "104.20.41.120", "172.66.40.1", "162.159.140.10")
+MAX_SWAP_ATTEMPTS = 3
+
+
+def swapped_node(node: dict, swap_ip: str) -> dict:
+    """Copy of `node` with ONLY the dial address replaced by `swap_ip`.
+    SNI/Host/path/credentials/port stay pinned: when the original relied
+    on its domain address as the TLS server name, that name is written
+    explicitly so the swapped config's TLS behavior is unchanged."""
+    out = dict(node)
+    out["host"] = swap_ip
+    server_name = _tls_server_name(node)
+    if node.get("scheme") == "vmess":
+        if not out.get("sni") and server_name:
+            out["sni"] = server_name
+    else:
+        params = dict(node.get("params") or {})
+        if not params.get("sni") and server_name:
+            params["sni"] = server_name
+        out["params"] = params
+    return out
+
+
+def swap_probe_group(rep: dict, xray_bin: str, timeout: float,
+                     deadline_ts: float, probe_fn=None) -> Tuple[bool, Optional[str]]:
+    """Try to prove one representative node address-changeable: probe
+    its swapped copies (up to MAX_SWAP_ATTEMPTS distinct CF IPs, never
+    its own current address) until one returns usable. Returns
+    (proven, swap_ip). probe_fn(swapped_node, swap_ip) -> result dict
+    is injectable for tests; the default runs the real Xray probe."""
+    attempts = 0
+    for ip in SWAP_IPS:
+        if attempts >= MAX_SWAP_ATTEMPTS:
+            break
+        if ip == rep.get("host", "").strip("[]"):
+            continue
+        if time.time() > deadline_ts:
+            break
+        attempts += 1
+        cand = swapped_node(rep, ip)
+        if probe_fn is not None:
+            res = probe_fn(cand, ip)
+        else:
+            res = probe_node(cand, xray_bin, timeout, deadline_ts)
+        if res.get("verdict") == "usable":
+            return True, ip
+    return False, None
+
+
+def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
+              timeout: float = 15.0, deadline_ts: Optional[float] = None,
+              resolve=None, probe_fn=None,
+              concurrency: int = 1) -> Tuple[List[bool], List[dict], dict]:
+    """Final ⚡ flags by data-proven address swap.
+
+    Swap-candidate groups (mark_cdn) get one representative swap-probed;
+    a group keeps ⚡ only when the swapped config returns 204. Entries
+    that fail (or are never probed before the deadline) stay published
+    unmarked — their normal probe already proved them usable. Returns
+    (flags, per-entry swap info, meta counts)."""
+    candidates = mark_cdn(usable, resolve=resolve)
+    groups: Dict[Tuple, List[int]] = {}
+    for i, u in enumerate(usable):
+        groups.setdefault(swap_identity(u["node"]), []).append(i)
+    cand_groups = {g for g, idxs in groups.items()
+                   if any(candidates[i] for i in idxs)}
+    if deadline_ts is None:
+        deadline_ts = time.time() + 300.0
+    can_probe = probe_fn is not None or bool(xray_bin)
+
+    def run_group(g: Tuple) -> Tuple[Tuple, bool, Optional[str], bool]:
+        idxs = groups[g]
+        rep_i = next((i for i in idxs if candidates[i]), idxs[0])
+        if not can_probe or time.time() > deadline_ts:
+            return g, False, None, True
+        proven, ip = swap_probe_group(usable[rep_i]["node"], xray_bin or "",
+                                      timeout, deadline_ts, probe_fn=probe_fn)
+        return g, proven, ip, False
+
+    proven_groups: Dict[Tuple, Optional[str]] = {}
+    skipped = 0
+    if concurrency and concurrency > 1 and len(cand_groups) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=concurrency) as pool:
+            for g, proven, ip, was_skipped in pool.map(run_group, sorted(cand_groups, key=str)):
+                if was_skipped:
+                    skipped += 1
+                elif proven:
+                    proven_groups[g] = ip
+    else:
+        for g in cand_groups:
+            g, proven, ip, was_skipped = run_group(g)
+            if was_skipped:
+                skipped += 1
+            elif proven:
+                proven_groups[g] = ip
+    flags: List[bool] = []
+    infos: List[dict] = []
+    for i, u in enumerate(usable):
+        g = swap_identity(u["node"])
+        proven = g in proven_groups
+        flags.append(proven)
+        infos.append({"zap_candidate": bool(candidates[i]),
+                      "swap_proven": proven,
+                      "swap_ip": proven_groups.get(g)})
+    meta = {"zap_candidates": sum(1 for c in candidates if c),
+            "zap_candidate_groups": len(cand_groups),
+            "swap_proven": sum(1 for f in flags if f),
+            "swap_proven_groups": len(proven_groups),
+            "swap_skipped_deadline": skipped}
+    return flags, infos, meta
 
 
 def _stream_settings(node: dict, cert_pin: str = "") -> dict:
@@ -735,20 +874,20 @@ def probe_node(node: dict, xray_bin: str, timeout: float,
 # --------------------------------------------------------------------------- output
 
 
-def display_name(node: dict, rank: int, latency_ms: int, resolve=None,
-                 cdn: Optional[bool] = None) -> str:
+def display_name(node: dict, rank: int, latency_ms: int,
+                 cdn: bool = False) -> str:
     """Primary-publisher name shape: [⚡ ]KT {scheme} {rank} {lat:.1f}s.
-    ⚡ marks an address-changeable (Cloudflare-fronted) node; the app
-    keys its address-change feature off that prefix."""
-    if cdn is None:
-        cdn = address_changeable(node, resolve=resolve)
+    `cdn` is the FINAL swap-proven ⚡ flag from prove_zap(); naming
+    alone never grants ⚡. The app keys its address-change feature off
+    that prefix and re-tests the swap live, so the mark must be earned
+    by a real swapped-address 204, not by CF-fronting alone."""
     prefix = "\u200e⚡ " if cdn else ""  # LRM first: ⚡ renders left of KT in RTL UIs (Omar 2026-12-19); primary parity
     return "%sKT %s %d %.1fs" % (prefix, node["scheme"], rank, latency_ms / 1000.0)
 
 
-def rename_uri(node: dict, rank: int, latency_ms: int, resolve=None,
-               cdn: Optional[bool] = None) -> str:
-    name = display_name(node, rank, latency_ms, resolve=resolve, cdn=cdn)
+def rename_uri(node: dict, rank: int, latency_ms: int,
+               cdn: bool = False) -> str:
+    name = display_name(node, rank, latency_ms, cdn=cdn)
     uri = node["uri"]
     if node["scheme"] == "vmess":
         # vmess names live in the ps field inside the base64 JSON.
@@ -777,23 +916,30 @@ def _ranked(usable: List[dict]):
     return out
 
 
-def build_subscription(usable: List[dict], resolve=None,
-                       flags: Optional[List[bool]] = None) -> str:
-    """Base64 subscription body: renamed URIs, fastest first."""
-    if flags is None:
-        flags = mark_cdn(usable, resolve=resolve)
+def build_subscription(usable: List[dict], flags: List[bool]) -> str:
+    """Base64 subscription body: renamed URIs, fastest first. `flags`
+    are the final swap-proven ⚡ flags from prove_zap()."""
     lines = [rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])
              for i, (u, rank) in enumerate(_ranked(usable))]
     return base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
 
 
-def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) -> dict:
+def write_outputs(out_dir: str, usable: List[dict], meta: dict,
+                  flags: Optional[List[bool]] = None,
+                  swap_infos: Optional[List[dict]] = None,
+                  swap_meta: Optional[dict] = None) -> dict:
+    """Write subscription.txt + results.json. Without swap proof
+    (flags=None) nothing is marked ⚡ — no proof, no mark."""
     os.makedirs(out_dir, exist_ok=True)
     sub_path = os.path.join(out_dir, "subscription.txt")
     preserved = False
+    if flags is None:
+        flags = [False] * len(usable)
+    if swap_infos is None:
+        swap_infos = [{"zap_candidate": False, "swap_proven": bool(f),
+                       "swap_ip": None} for f in flags]
     if usable:
-        body = build_subscription(usable, resolve=resolve,
-                                  flags=mark_cdn(usable, resolve=resolve))
+        body = build_subscription(usable, flags)
         with open(sub_path, "w", encoding="utf-8") as fh:
             fh.write(body + "\n")
     else:
@@ -807,10 +953,12 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) ->
         else:
             with open(sub_path, "w", encoding="utf-8") as fh:
                 fh.write("")
-    flags = mark_cdn(usable, resolve=resolve)
     results = dict(meta)
     results["usable_count"] = len(usable)
     results["cdn_count"] = sum(1 for f in flags if f)
+    results["swap_proven"] = sum(1 for f in flags if f)
+    if swap_meta:
+        results.update(swap_meta)
     by_scheme: Dict[str, int] = {}
     for u in usable:
         by_scheme[u["node"]["scheme"]] = by_scheme.get(u["node"]["scheme"], 0) + 1
@@ -825,6 +973,9 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict, resolve=None) ->
          "setup_ms": u.get("setup_ms"),
          "cert_pin": bool(u.get("cert_pin")),
          "cdn": 1 if flags[i] else 0,
+         "zap_candidate": 1 if swap_infos[i].get("zap_candidate") else 0,
+         "swap_proven": 1 if swap_infos[i].get("swap_proven") else 0,
+         "swap_ip": swap_infos[i].get("swap_ip"),
          "fingerprint": fingerprint(u["node"]["uri"]),
          "uri": rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])}
         for i, (u, rank) in enumerate(_ranked(usable))]
@@ -866,6 +1017,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     ap.add_argument("--timeout", type=float, default=15.0)
     ap.add_argument("--deadline", type=float, default=480.0,
                     help="probing budget in seconds")
+    ap.add_argument("--swap-budget", type=float, default=300.0,
+                    help="address-swap proof budget in seconds (⚡ phase)")
     args = ap.parse_args(argv)
 
     cycle_started = time.time()
@@ -927,6 +1080,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     usable.sort(key=lambda u: (u["latency_ms"] is None, u["latency_ms"] or 0))
     print("probed: %d, usable: %d, stages: %s" % (probed, len(usable), stages))
 
+    # ⚡ phase: only swap candidates are re-probed, one representative
+    # per swap-identity group, address replaced by a Cloudflare edge IP.
+    # ⚡ survives only where the swapped config still returns 204.
+    swap_deadline_ts = time.time() + args.swap_budget
+    flags, swap_infos, swap_meta = prove_zap(
+        usable, xray_bin=args.xray, timeout=args.timeout,
+        deadline_ts=swap_deadline_ts, concurrency=args.concurrency)
+    print("zap: candidates=%d (groups %d), swap-proven=%d (groups %d), "
+          "skipped-deadline=%d"
+          % (swap_meta["zap_candidates"], swap_meta["zap_candidate_groups"],
+             swap_meta["swap_proven"], swap_meta["swap_proven_groups"],
+             swap_meta["swap_skipped_deadline"]))
+
     selected_by_security: Dict[str, int] = {}
     for n in selected:
         k = node_security(n)
@@ -940,15 +1106,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             "candidates_probed": probed,
             "stages": stages,
             "cycle_seconds": int(time.time() - cycle_started)}
-    results = write_outputs(args.out_dir, usable, meta)
+    results = write_outputs(args.out_dir, usable, meta, flags=flags,
+                            swap_infos=swap_infos, swap_meta=swap_meta)
     if usable and results.get("cdn_count", 0) == 0:
         # Never block publishing data-proven nodes, but make a zero-⚡
         # cycle impossible to miss (2026-12-19 defect class).
-        print("::warning::usable=%d but cdn_count=0 (no ⚡ nodes); "
-              "selected_by_security=%s usable_by_scheme=%s"
-              % (len(usable), selected_by_security,
-                 results.get("usable_by_scheme")))
-    print("wrote subscription.txt + results.json (usable=%d)" % len(usable))
+        print("::warning::usable=%d but swap_proven=0 (no ⚡ nodes); "
+              "zap_candidates=%d selected_by_security=%s usable_by_scheme=%s"
+              % (len(usable), swap_meta["zap_candidates"],
+                 selected_by_security, results.get("usable_by_scheme")))
+    print("wrote subscription.txt + results.json (usable=%d, swap-proven ⚡=%d)"
+          % (len(usable), results.get("swap_proven", 0)))
     return 0
 
 

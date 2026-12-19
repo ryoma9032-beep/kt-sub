@@ -1,6 +1,7 @@
 """Unit tests for probe.py — parsing, Xray config shape, subscription
-formatting, candidate selection. No network anywhere: these tests must
-pass on a machine with networking disabled."""
+formatting, candidate selection, and the ⚡ address-swap proof (swap
+outcomes are mocked). No network anywhere: these tests must pass on a
+machine with networking disabled."""
 
 import base64
 import json
@@ -195,7 +196,7 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_subscription_roundtrip(self):
         usable = self._usable()
-        body = probe.build_subscription(usable, resolve=lambda h: [])
+        body = probe.build_subscription(usable, [False, False, False])
         decoded = base64.b64decode(body).decode("utf-8")
         lines = decoded.splitlines()
         self.assertEqual(len(lines), 3)
@@ -208,28 +209,33 @@ class SubscriptionTests(unittest.TestCase):
 
     def test_rename_preserves_credentials(self):
         node = probe.parse_uri(TROJAN_WS)
-        renamed = probe.rename_uri(node, 1, 180, resolve=lambda h: [])
+        renamed = probe.rename_uri(node, 1, 180)
         n = probe.parse_uri(renamed)
         self.assertEqual(n["password"], "test-password")
         self.assertEqual(n["host"], "node2.example.net")
 
-    def test_zap_marks_cloudflare_fronted(self):
+    def test_zap_candidacy_cloudflare_fronted(self):
+        # CF-fronting makes a node a swap CANDIDATE; the ⚡ mark itself
+        # requires the swap proof (SwapProbeTests below).
         cf = lambda h: ["104.20.41.120"]          # inside 104.16.0.0/13
         plain = lambda h: ["203.0.113.10"]        # TEST-NET, never CF
         xhttp = probe.parse_uri(VLESS_XHTTP)      # tls + xhttp
         self.assertTrue(probe.address_changeable(xhttp, resolve=cf))
         self.assertFalse(probe.address_changeable(xhttp, resolve=plain))
         self.assertFalse(probe.address_changeable(xhttp, resolve=lambda h: []))
-        reality = probe.parse_uri(VLESS_REALITY)  # reality + tcp: never ⚡
+        reality = probe.parse_uri(VLESS_REALITY)  # reality + tcp: never candidate
         self.assertFalse(probe.address_changeable(reality, resolve=cf))
-        name = probe.display_name(xhttp, 7, 1400, resolve=cf)
-        self.assertEqual(name, "\u200e⚡ KT vless 7 1.4s")
-        self.assertEqual(probe.display_name(xhttp, 7, 1400, resolve=plain),
+        # Naming renders the proven flag; it never grants it.
+        self.assertEqual(probe.display_name(xhttp, 7, 1400, cdn=True),
+                         "\u200e⚡ KT vless 7 1.4s")
+        self.assertEqual(probe.display_name(xhttp, 7, 1400, cdn=False),
+                         "KT vless 7 1.4s")
+        self.assertEqual(probe.display_name(xhttp, 7, 1400),
                          "KT vless 7 1.4s")
 
     def test_vmess_name_goes_in_ps(self):
         node = probe.parse_uri(vmess_uri())       # ws + tls
-        renamed = probe.rename_uri(node, 3, 900, resolve=lambda h: ["104.20.41.120"])
+        renamed = probe.rename_uri(node, 3, 900, cdn=True)
         obj = json.loads(base64.b64decode(renamed[len("vmess://"):]).decode())
         self.assertEqual(obj["ps"], "\u200e⚡ KT vmess 3 0.9s")
         self.assertEqual(obj["id"], UUID)
@@ -242,7 +248,7 @@ class SubscriptionTests(unittest.TestCase):
                     "sources_total": 20, "sources_fetched": 20, "fetch_errors": 0,
                     "candidates_total": 100, "candidates_selected": 50,
                     "candidates_probed": 50, "stages": {"data": 3}, "cycle_seconds": 42}
-            res = probe.write_outputs(d, usable, meta, resolve=lambda h: [])
+            res = probe.write_outputs(d, usable, meta, flags=[False, False, False])
             self.assertEqual(res["usable_count"], 3)
             self.assertFalse(res["preserved_previous_subscription"])
             with open(os.path.join(d, "subscription.txt")) as fh:
@@ -291,7 +297,7 @@ class FallbackZapRegressionTests(unittest.TestCase):
 
     def test_zap_is_literal_in_fragment(self):
         node = probe.parse_uri(VLESS_XHTTP)
-        renamed = probe.rename_uri(node, 1, 500, resolve=lambda h: ["104.20.41.120"])
+        renamed = probe.rename_uri(node, 1, 500, cdn=True)
         self.assertIn("⚡", renamed)
         self.assertNotIn("%E2%9A%A1", renamed.upper().replace("⚡", ""))
 
@@ -317,12 +323,172 @@ class FallbackZapRegressionTests(unittest.TestCase):
                        "setup_ms": 150, "verdict": "usable", "stage": "data"},
                       {"node": probe.parse_uri(VLESS_REALITY), "latency_ms": 90,
                        "setup_ms": 120, "verdict": "usable", "stage": "data"}]
-            res = probe.write_outputs(d, usable, {}, resolve=lambda h: ["104.20.41.120"])
+            swap_meta = {"zap_candidates": 1, "zap_candidate_groups": 1,
+                         "swap_proven": 1, "swap_proven_groups": 1,
+                         "swap_skipped_deadline": 0}
+            infos = [{"zap_candidate": True, "swap_proven": True,
+                      "swap_ip": "104.16.132.229"},
+                     {"zap_candidate": False, "swap_proven": False,
+                      "swap_ip": None}]
+            res = probe.write_outputs(d, usable, {}, flags=[True, False],
+                                      swap_infos=infos, swap_meta=swap_meta)
             self.assertEqual(res["cdn_count"], 1)
+            self.assertEqual(res["swap_proven"], 1)
+            self.assertEqual(res["zap_candidates"], 1)
             self.assertEqual(res["usable_by_scheme"], {"vless": 2})
+            node0 = res["nodes"][0]
+            self.assertEqual(node0["swap_proven"], 1)
+            self.assertEqual(node0["swap_ip"], "104.16.132.229")
             body = open(os.path.join(d, "subscription.txt")).read().strip()
             plain = base64.b64decode(body).decode("utf-8")
             self.assertIn("⚡", plain)
+
+
+class SwapProbeTests(unittest.TestCase):
+    """⚡ = data-proven address swap (2026-12-19 tightening). The app
+    re-tests the swap live and rejected 28 of our 70 CF-fronted marks
+    (vmess 29→4, trojan →0), so CF-fronting alone no longer earns ⚡.
+    All swap outcomes here are mocked — no network, no Xray."""
+
+    CF = staticmethod(lambda h: ["104.20.41.120"])
+
+    def _entry(self, uri, lat=100):
+        return {"node": probe.parse_uri(uri), "latency_ms": lat,
+                "setup_ms": lat + 50, "verdict": "usable", "stage": "data"}
+
+    def _recorder(self, verdict):
+        calls = []
+        def fn(swapped, ip):
+            calls.append((swapped["host"], ip))
+            return {"verdict": verdict, "stage": "data",
+                    "latency_ms": 120 if verdict == "usable" else None,
+                    "setup_ms": 200}
+        return fn, calls
+
+    def test_swap_pass_keeps_zap(self):
+        usable = [self._entry(VLESS_XHTTP)]
+        fn, calls = self._recorder("usable")
+        flags, infos, meta = probe.prove_zap(usable, resolve=self.CF, probe_fn=fn)
+        self.assertEqual(flags, [True])
+        self.assertEqual(meta["swap_proven"], 1)
+        self.assertEqual(meta["zap_candidates"], 1)
+        self.assertEqual(infos[0]["swap_ip"], probe.SWAP_IPS[0])
+        self.assertEqual(calls, [(probe.SWAP_IPS[0], probe.SWAP_IPS[0])])
+        body = probe.build_subscription(usable, flags)
+        self.assertIn("⚡", base64.b64decode(body).decode("utf-8"))
+
+    def test_swap_fail_drops_zap_but_keeps_node(self):
+        usable = [self._entry(VLESS_XHTTP), self._entry(TROJAN_WS, lat=200)]
+        fn, calls = self._recorder("failed")
+        flags, infos, meta = probe.prove_zap(usable, resolve=self.CF, probe_fn=fn)
+        self.assertEqual(flags, [False, False])
+        self.assertEqual(meta["swap_proven"], 0)
+        self.assertEqual(meta["zap_candidates"], 2)
+        # Both candidates were swap-probed (bounded attempts each)…
+        self.assertEqual(len(calls), 2 * probe.MAX_SWAP_ATTEMPTS)
+        # …and both stay published, unmarked.
+        body = probe.build_subscription(usable, flags)
+        plain = base64.b64decode(body).decode("utf-8")
+        self.assertEqual(len(plain.splitlines()), 2)
+        self.assertNotIn("⚡", plain)
+
+    def test_non_candidate_never_swap_probed(self):
+        usable = [self._entry(VLESS_REALITY)]  # reality: never a candidate
+        fn, calls = self._recorder("usable")
+        flags, infos, meta = probe.prove_zap(usable, resolve=self.CF, probe_fn=fn)
+        self.assertEqual(flags, [False])
+        self.assertEqual(calls, [])
+        self.assertEqual(meta["zap_candidates"], 0)
+        self.assertFalse(infos[0]["zap_candidate"])
+
+    def test_swap_identity_propagation_single_probe(self):
+        # Two copies differing ONLY by dial address share one swapped
+        # config, so one proof covers both — probed once.
+        a = self._entry(VLESS_XHTTP)
+        b = self._entry(VLESS_XHTTP.replace("node1", "mirror9"), lat=200)
+        fn, calls = self._recorder("usable")
+        flags, infos, meta = probe.prove_zap([a, b], resolve=self.CF, probe_fn=fn)
+        self.assertEqual(flags, [True, True])
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(meta["zap_candidate_groups"], 1)
+        self.assertEqual(meta["swap_proven_groups"], 1)
+
+    def test_distinct_identities_probed_separately(self):
+        # Same credential+path but different SNI → different swapped
+        # config → separate proof required (no loose propagation).
+        a = self._entry(VLESS_XHTTP)
+        b = self._entry(VLESS_XHTTP.replace("cdn.example.net", "other.example.net"),
+                        lat=200)
+        fn, calls = self._recorder("usable")
+        flags, infos, meta = probe.prove_zap([a, b], resolve=self.CF, probe_fn=fn)
+        self.assertEqual(flags, [True, True])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(meta["zap_candidate_groups"], 2)
+
+    def test_swap_skips_own_address(self):
+        uri = ("vless://%s@%s:443?security=tls&type=xhttp&sni=cdn.example.net"
+               "&host=cdn.example.net&path=/xhttp#n" % (UUID, probe.SWAP_IPS[0]))
+        usable = [self._entry(uri)]
+        fn, calls = self._recorder("usable")
+        flags, infos, meta = probe.prove_zap(usable, resolve=self.CF, probe_fn=fn)
+        self.assertEqual(flags, [True])
+        self.assertEqual(calls[0][1], probe.SWAP_IPS[1])
+
+    def test_swapped_node_changes_only_address(self):
+        node = probe.parse_uri(VLESS_XHTTP)  # explicit sni/host present
+        swapped = probe.swapped_node(node, "104.16.132.229")
+        self.assertEqual(swapped["host"], "104.16.132.229")
+        orig = probe.build_outbound(node)
+        new = probe.build_outbound(swapped)
+        self.assertEqual(new["settings"]["vnext"][0]["address"], "104.16.132.229")
+        self.assertEqual(new["streamSettings"], orig["streamSettings"])
+        self.assertEqual(new["settings"]["vnext"][0]["users"],
+                         orig["settings"]["vnext"][0]["users"])
+
+    def test_swapped_node_pins_sni_from_domain(self):
+        # No sni/host params: the domain address IS the server name.
+        # After the swap it must stay pinned, or TLS behavior changes.
+        uri = ("vless://%s@edge.example.org:443?security=tls&type=ws"
+               "&path=%%2Fws#n" % UUID)
+        node = probe.parse_uri(uri)
+        self.assertEqual(probe._tls_server_name(node), "edge.example.org")
+        swapped = probe.swapped_node(node, "104.16.132.229")
+        self.assertEqual(swapped["params"]["sni"], "edge.example.org")
+        out = probe.build_outbound(swapped)
+        self.assertEqual(out["settings"]["vnext"][0]["address"], "104.16.132.229")
+        self.assertEqual(out["streamSettings"]["tlsSettings"]["serverName"],
+                         "edge.example.org")
+
+    def test_swapped_vmess_pins_sni(self):
+        j = {"v": "2", "ps": "v", "add": "node3.example.net", "port": "443",
+             "id": UUID, "aid": "0", "net": "ws", "type": "none",
+             "host": "", "path": "/vmess", "tls": "tls", "sni": ""}
+        node = probe.parse_uri(
+            "vmess://" + base64.b64encode(json.dumps(j).encode()).decode())
+        swapped = probe.swapped_node(node, "172.66.40.1")
+        self.assertEqual(swapped["host"], "172.66.40.1")
+        self.assertEqual(swapped["sni"], "node3.example.net")
+        out = probe.build_outbound(swapped)
+        self.assertEqual(out["settings"]["vnext"][0]["address"], "172.66.40.1")
+        self.assertEqual(out["streamSettings"]["tlsSettings"]["serverName"],
+                         "node3.example.net")
+
+    def test_swap_deadline_skips_without_zap(self):
+        usable = [self._entry(VLESS_XHTTP)]
+        fn, calls = self._recorder("usable")
+        flags, infos, meta = probe.prove_zap(
+            usable, resolve=self.CF, probe_fn=fn, deadline_ts=0.0)
+        self.assertEqual(flags, [False])
+        self.assertEqual(calls, [])
+        self.assertEqual(meta["swap_skipped_deadline"], 1)
+
+    def test_no_proof_means_no_zap(self):
+        # prove_zap without any probe path (no xray, no mock) must
+        # grant nothing: no proof, no ⚡.
+        usable = [self._entry(VLESS_XHTTP)]
+        flags, infos, meta = probe.prove_zap(usable, resolve=self.CF)
+        self.assertEqual(flags, [False])
+        self.assertEqual(meta["swap_proven"], 0)
 
 
 class SourcesFileTests(unittest.TestCase):
