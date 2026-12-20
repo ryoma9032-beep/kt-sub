@@ -1131,14 +1131,25 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     texts: List[Tuple[int, str]] = []
     fetch_errors = 0
+    # Hard cap on the fetch phase: a slow-drip source must never eat
+    # the probe/swap budget (2026-12-20 run 50688733938: fetch+select
+    # consumed the whole 600s budget, 0 candidates were probed).
+    FETCH_CAP_SECONDS = 150.0
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
         futures = {pool.submit(fetch_source, u): i for i, u in enumerate(urls)}
-        for fut in concurrent.futures.as_completed(futures):
-            try:
-                texts.append((futures[fut], fut.result()))
-            except Exception as exc:
-                fetch_errors += 1
-                print("source %d fetch failed: %s" % (futures[fut], type(exc).__name__))
+        try:
+            for fut in concurrent.futures.as_completed(
+                    futures, timeout=FETCH_CAP_SECONDS):
+                try:
+                    texts.append((futures[fut], fut.result()))
+                except Exception as exc:
+                    fetch_errors += 1
+                    print("source %d fetch failed: %s" % (futures[fut], type(exc).__name__))
+        except concurrent.futures.TimeoutError:
+            pending = [i for f, i in futures.items() if not f.done()]
+            fetch_errors += len(pending)
+            print("fetch cap %.0fs hit; abandoning %d slow sources: %s"
+                  % (FETCH_CAP_SECONDS, len(pending), pending))
     texts.sort(key=lambda t: t[0])
     print("sources fetched: %d/%d" % (len(texts), len(urls)))
     if not texts:
@@ -1159,9 +1170,14 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Fetch + probe + swap <= total_budget (+ one in-flight probe
     # overrun), keeping the step safely under the 15-min job timeout
     # that cancelled the 2026-12-20 16:45Z run before it could commit.
-    overall_deadline_ts = cycle_started + args.total_budget
-    deadline_ts = min(time.time() + args.deadline,
-                      overall_deadline_ts - args.swap_budget)
+    # Anchor the budget HERE, at probe-phase start: fetch time must
+    # not consume the probe budget. Fetch is capped separately above
+    # (150s), so fetch(<=150) + probe(<=300) + swap(<=300) stays
+    # under the 900s CI job timeout.
+    probe_started = time.time()
+    overall_deadline_ts = probe_started + args.total_budget
+    deadline_ts = probe_started + max(
+        60.0, min(args.deadline, args.total_budget - args.swap_budget))
     usable: List[dict] = []
     probed = 0
     stages: Dict[str, int] = {}
