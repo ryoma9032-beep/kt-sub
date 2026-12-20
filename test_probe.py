@@ -491,6 +491,172 @@ class SwapProbeTests(unittest.TestCase):
         self.assertEqual(meta["swap_proven"], 0)
 
 
+class ZapSelectionFixTests(unittest.TestCase):
+    """2026-12-19 ⚡ starvation (first swap-only Actions publish, 86
+    usable, ⚡=0): selection DID include 972 tls nodes, but usable
+    tls+CDN came out 0 — stale public tls+CDN lists pass at ~0-2%
+    from the runner while reality passes at ~18%, 238 cert-stage
+    failures killed zap candidates, and the CF-DNS candidacy
+    pre-filter could zero the swap phase. Fixes: zap quota 50% with
+    CF-fronted-first ordering, bucket-aware redistribution (reality
+    last), zap rescue passes, cert-pin retry for zap_class, and
+    candidacy = every usable tls+CDN node (swap probe is the proof)."""
+
+    def _node(self, uri, src=0):
+        n = probe.parse_uri(uri)
+        n["_src"] = src
+        return n
+
+    def _entry(self, uri, lat=100):
+        return {"node": probe.parse_uri(uri), "latency_ms": lat,
+                "setup_ms": lat + 50, "verdict": "usable", "stage": "data"}
+
+    def test_zap_slots_guaranteed_under_reality_flood(self):
+        nodes = []
+        for i in range(2000):  # reality flood
+            nodes.append(self._node(VLESS_REALITY.replace("203.0.113.10",
+                                                          "203.0.113.%d" % (i % 250 + 1))
+                                    .replace("abcd", "s%04d" % i)))
+        for i in range(300):   # tls+ws, CF-fronted (front host resolves CF)
+            nodes.append(self._node(
+                "vless://%s@cf%d.example.net:443?security=tls&type=ws"
+                "&host=front%d.example.net&path=/ws&sni=front%d.example.net#n"
+                % (UUID, i, i, i)))
+        for i in range(300):   # tls+ws, not CF-fronted
+            nodes.append(self._node(
+                "vless://%s@plain%d.example.net:443?security=tls&type=ws"
+                "&host=plain%d.example.net&path=/ws&sni=plain%d.example.net#n"
+                % (UUID, i, i, i)))
+        resolve = lambda h: ["104.20.41.120"] if h.startswith("front") \
+            else ["203.0.113.10"]
+        picked = probe.select_candidates(nodes, 200, resolve=resolve)
+        self.assertEqual(len(picked), 200)
+        zap = [n for n in picked if probe.is_swap_candidate(n)]
+        reality = [n for n in picked if probe.node_security(n) == "reality"]
+        fronted = [n for n in zap if probe.address_changeable(n, resolve=resolve)]
+        self.assertGreaterEqual(len(zap), 95)        # 50% quota = 100
+        self.assertLessEqual(len(reality), 45)       # 20% quota, fill-last
+        self.assertGreaterEqual(len(fronted), 95)    # CF-fronted first
+
+    def test_swap_probe_runs_on_non_fronted_tls_ws(self):
+        # Candidacy widened: a usable tls+ws node whose front host does
+        # NOT resolve into CF ranges is still swap-probed; the swap
+        # proof alone decides ⚡.
+        usable = [self._entry(TROJAN_WS)]
+        calls = []
+        def fn(swapped, ip):
+            calls.append(ip)
+            return {"verdict": "usable", "stage": "data",
+                    "latency_ms": 100, "setup_ms": 200}
+        resolve = lambda h: ["203.0.113.10"]  # nothing CF-fronted
+        flags, infos, meta = probe.prove_zap(usable, resolve=resolve, probe_fn=fn)
+        self.assertEqual(flags, [True])
+        self.assertEqual(meta["zap_candidates"], 1)
+        self.assertEqual(meta["cf_fronted_candidates"], 0)
+        self.assertIsNone(meta["zap_zero_reason"])
+        self.assertTrue(calls)
+
+    def test_zero_zap_reason_no_tls_cdn_usable(self):
+        usable = [self._entry(VLESS_REALITY)]
+        flags, infos, meta = probe.prove_zap(
+            usable, resolve=lambda h: ["104.20.41.120"],
+            probe_fn=lambda s, ip: {"verdict": "usable", "stage": "data",
+                                    "latency_ms": 1, "setup_ms": 1})
+        self.assertEqual(flags, [False])
+        self.assertEqual(meta["zap_zero_reason"], "no_tls_cdn_usable")
+
+    def test_zero_zap_reason_all_swap_probes_failed(self):
+        usable = [self._entry(VLESS_XHTTP)]
+        flags, infos, meta = probe.prove_zap(
+            usable, resolve=lambda h: ["104.20.41.120"],
+            probe_fn=lambda s, ip: {"verdict": "failed", "stage": "data",
+                                    "latency_ms": None, "setup_ms": None})
+        self.assertEqual(flags, [False])
+        self.assertEqual(meta["swap_probed_groups"], 1)
+        self.assertEqual(meta["zap_zero_reason"], "all_swap_probes_failed")
+
+    def test_zero_zap_reason_budget_exhausted(self):
+        usable = [self._entry(VLESS_XHTTP)]
+        flags, infos, meta = probe.prove_zap(
+            usable, resolve=lambda h: ["104.20.41.120"],
+            probe_fn=lambda s, ip: {"verdict": "usable", "stage": "data",
+                                    "latency_ms": 1, "setup_ms": 1},
+            deadline_ts=0.0)
+        self.assertEqual(flags, [False])
+        self.assertEqual(meta["zap_zero_reason"], "swap_budget_exhausted")
+
+    def test_rescue_candidates_exclude_probed_fronted_first(self):
+        nodes = []
+        for i in range(10):
+            nodes.append(self._node(
+                "vless://%s@cf%d.example.net:443?security=tls&type=ws"
+                "&host=front%d.example.net&path=/ws&sni=front%d.example.net#n"
+                % (UUID, i, i, i)))
+        for i in range(10):
+            nodes.append(self._node(
+                "vless://%s@plain%d.example.net:443?security=tls&type=ws"
+                "&host=plain%d.example.net&path=/ws&sni=plain%d.example.net#n"
+                % (UUID, i, i, i)))
+        nodes.append(self._node(VLESS_REALITY))
+        resolve = lambda h: ["104.20.41.120"] if h.startswith("front") \
+            else ["203.0.113.10"]
+        probed = {probe.node_signature(n) for n in nodes[:5]}  # 5 fronted done
+        batch = probe.zap_rescue_candidates(nodes, probed, 8, resolve=resolve)
+        self.assertEqual(len(batch), 8)
+        self.assertTrue(all(probe.is_swap_candidate(n) for n in batch))
+        self.assertTrue(all(probe.node_signature(n) not in probed for n in batch))
+        fronted = [n for n in batch if probe.address_changeable(n, resolve=resolve)]
+        self.assertGreaterEqual(len(fronted), 5)  # remaining fronted lead
+        all_sigs = {probe.node_signature(n) for n in nodes}
+        self.assertEqual(probe.zap_rescue_candidates(nodes, all_sigs, 8,
+                                                     resolve=resolve), [])
+
+    def test_cert_retry_for_zap_class_without_insecure_flag(self):
+        node = probe.parse_uri(TROJAN_WS)  # tls+ws, no allowInsecure
+        self.assertFalse(probe._wants_insecure(node))
+        calls = []
+        orig_once, orig_pin = probe.probe_once, probe.fetch_cert_pin
+        def fake_once(n, xray_bin, timeout, cert_pin=""):
+            calls.append(cert_pin)
+            if not cert_pin:
+                return {"verdict": "failed", "stage": "cert",
+                        "latency_ms": None, "setup_ms": None}
+            return {"verdict": "usable", "stage": "data",
+                    "latency_ms": 90, "setup_ms": 150}
+        probe.probe_once = fake_once
+        probe.fetch_cert_pin = lambda n, timeout=10.0: "ab" * 32
+        try:
+            res = probe.probe_node(node, "xray", 5.0, 9999999999.0)
+        finally:
+            probe.probe_once, probe.fetch_cert_pin = orig_once, orig_pin
+        self.assertEqual(res["verdict"], "usable")
+        self.assertTrue(res.get("cert_pin"))
+        self.assertEqual(len(calls), 2)
+
+    def test_results_carry_reason_and_transport(self):
+        with tempfile.TemporaryDirectory() as d:
+            usable = [self._entry(VLESS_REALITY)]
+            meta = {"candidates_by_transport": {
+                        "selected": {"reality/tcp": 1},
+                        "usable": {"reality/tcp": 1}},
+                    "zap_rescue_rounds": 2, "zap_rescue_probed": 10,
+                    "zap_rescue_usable": 0}
+            swap_meta = {"zap_candidates": 0, "zap_candidate_groups": 0,
+                         "cf_fronted_candidates": 0, "swap_probed_groups": 0,
+                         "swap_proven": 0, "swap_proven_groups": 0,
+                         "swap_skipped_deadline": 0,
+                         "zap_zero_reason": "no_tls_cdn_usable"}
+            infos = [{"zap_candidate": False, "cf_fronted": False,
+                      "swap_proven": False, "swap_ip": None}]
+            res = probe.write_outputs(d, usable, meta, flags=[False],
+                                      swap_infos=infos, swap_meta=swap_meta)
+            self.assertEqual(res["zap_zero_reason"], "no_tls_cdn_usable")
+            self.assertEqual(res["candidates_by_transport"]["usable"],
+                             {"reality/tcp": 1})
+            self.assertEqual(res["zap_rescue_rounds"], 2)
+            self.assertEqual(res["nodes"][0]["cf_fronted"], 0)
+
+
 class SourcesFileTests(unittest.TestCase):
     def test_sources_txt(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sources.txt")
