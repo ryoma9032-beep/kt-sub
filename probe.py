@@ -316,29 +316,38 @@ def swapped_node(node: dict, swap_ip: str) -> dict:
 
 
 def swap_probe_group(rep: dict, xray_bin: str, timeout: float,
-                     deadline_ts: float, probe_fn=None) -> Tuple[bool, Optional[str]]:
+                     deadline_ts: float, probe_fn=None):
     """Try to prove one representative node address-changeable: probe
     its swapped copies (up to MAX_SWAP_ATTEMPTS distinct CF IPs, never
-    its own current address) until one returns usable. Returns
-    (proven, swap_ip). probe_fn(swapped_node, swap_ip) -> result dict
-    is injectable for tests; the default runs the real Xray probe."""
-    attempts = 0
-    for ip in SWAP_IPS:
-        if attempts >= MAX_SWAP_ATTEMPTS:
-            break
-        if ip == rep.get("host", "").strip("[]"):
-            continue
-        if time.time() > deadline_ts:
-            break
-        attempts += 1
+    its own current address) IN PARALLEL until one returns usable.
+    Parallel attempts cut worst-case group time from 3 sequential
+    timeouts to one, which is what lets the swap reserve shrink and
+    the probe phase grow. Returns (proven, swap_ip, latency_ms) --
+    latency of the proving swap probe, the strength measure for
+    ranking ⚡ entries. probe_fn(swapped_node, swap_ip) -> result
+    dict is injectable for tests."""
+    ips = [ip for ip in SWAP_IPS
+           if ip != rep.get("host", "").strip("[]")][:MAX_SWAP_ATTEMPTS]
+    if not ips or time.time() > deadline_ts:
+        return False, None, None
+
+    def attempt(ip):
         cand = swapped_node(rep, ip)
         if probe_fn is not None:
-            res = probe_fn(cand, ip)
-        else:
-            res = probe_node(cand, xray_bin, timeout, deadline_ts)
-        if res.get("verdict") == "usable":
-            return True, ip
-    return False, None
+            return ip, probe_fn(cand, ip)
+        return ip, probe_node(cand, xray_bin, timeout, deadline_ts)
+
+    best = None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as pool:
+        for ip, res in pool.map(attempt, ips):
+            if res.get("verdict") == "usable":
+                lat = res.get("latency_ms")
+                if best is None or (lat is not None and
+                                    (best[1] is None or lat < best[1])):
+                    best = (ip, lat)
+    if best is not None:
+        return True, best[0], best[1]
+    return False, None, None
 
 
 def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
@@ -375,11 +384,12 @@ def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
         rep_i = next((i for i in idxs if candidates[i]), idxs[0])
         if not can_probe or time.time() > deadline_ts:
             return g, False, None, True
-        proven, ip = swap_probe_group(usable[rep_i]["node"], xray_bin or "",
-                                      timeout, deadline_ts, probe_fn=probe_fn)
-        return g, proven, ip, False
+        proven, ip, lat = swap_probe_group(
+            usable[rep_i]["node"], xray_bin or "", timeout, deadline_ts,
+            probe_fn=probe_fn)
+        return g, proven, (ip, lat), False
 
-    proven_groups: Dict[Tuple, Optional[str]] = {}
+    proven_groups: Dict[Tuple, Tuple] = {}
     skipped = 0
     probed_groups = 0
     if concurrency and concurrency > 1 and len(cand_groups) > 1:
@@ -405,11 +415,13 @@ def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
     for i, u in enumerate(usable):
         g = swap_identity(u["node"])
         proven = g in proven_groups
+        swap_ip, swap_lat = proven_groups.get(g, (None, None))
         flags.append(proven)
         infos.append({"zap_candidate": bool(candidates[i]),
                       "cf_fronted": bool(cf_fronted[i]),
                       "swap_proven": proven,
-                      "swap_ip": proven_groups.get(g)})
+                      "swap_ip": swap_ip,
+                      "swap_latency_ms": swap_lat})
     tls_cdn_usable = sum(1 for c in candidates if c)
     if proven_groups:
         zero_reason = None
@@ -662,13 +674,16 @@ def _bucket(node: dict) -> str:
     return "rest"
 
 
-# zap_class gets half the probe budget and reality is capped at a
-# fifth: the 2026-12-19 starvation run selected 972 tls nodes yet
-# produced ZERO usable tls+CDN nodes (public tls+CDN lists are mostly
-# stale; reality passes at ~18%, tls+CDN at ~0-2%), so ⚡ needs both
-# more zap attempts and better-targeted ones (CF-fronted first).
-_BUCKET_QUOTAS = (("zap_class", 0.50), ("vmess", 0.15),
-                  ("reality", 0.20), ("rest", 0.15))
+# zap_class gets most of the probe budget (Omar 2026-12-23: the
+# largest possible count of address-changeable ⚡ nodes is the
+# primary objective, total usable secondary). Measured 2026-12-23
+# publish: 87 usable / 22 ⚡; zap probed 1454 -> 26 usable tls+CDN
+# -> 11 swap groups -> 9 proven groups / 22 ⚡ entries, so the ⚡
+# bottleneck is usable zap candidates, not swap-proof yield
+# (9/11 groups proved). Reality (54/320 usable that run) keeps a
+# floor share but never crowds out ⚡ attempts.
+_BUCKET_QUOTAS = (("zap_class", 0.65), ("vmess", 0.10),
+                  ("reality", 0.15), ("rest", 0.10))
 # Unused quota flows to zap_class first and reality last, so reality
 # can never crowd out ⚡ candidates through the redistribution fill.
 _FILL_ORDER = ("zap_class", "vmess", "rest", "reality")
@@ -676,24 +691,113 @@ _FILL_ORDER = ("zap_class", "vmess", "rest", "reality")
 _ZAP_FRONT_CHECK_LIMIT = 4000
 # Zap rescue: if a probe pass leaves fewer usable tls+CDN nodes than
 # this, probe another slice of the zap pool (see main()).
-ZAP_MIN_USABLE = 20
-ZAP_RESCUE_CAP = 800
+ZAP_MIN_USABLE = 40
+ZAP_RESCUE_CAP = 1200
 ZAP_RESCUE_ROUNDS = 2
 
 
 def _zap_ordered(zap_nodes: List[dict], resolve=None) -> List[dict]:
     """Zap-class nodes in probe order: CF-fronted first (likeliest to
     earn ⚡), priority order within each tier. Resolution is bounded
-    to the pool head; unchecked nodes keep priority order after the
-    checked non-fronted tier."""
+    to the pool head and parallelised: sequential DNS over the
+    4000-node head ate probe-phase seconds in the rescue pass.
+    Unchecked nodes keep priority order after the checked
+    non-fronted tier."""
+    head = zap_nodes[:_ZAP_FRONT_CHECK_LIMIT]
+    hosts = []
+    seen = set()
+    for n in head:
+        for h in _front_hosts(n):
+            if h not in seen:
+                seen.add(h)
+                hosts.append(h)
+    resolver = resolve or _resolve_ips
+    resolved: Dict[str, List[str]] = {}
+    if hosts:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+            for h, ips in zip(hosts, pool.map(
+                    lambda h: (h, resolver(h)), hosts)):
+                resolved[h] = ips[1] if isinstance(ips, tuple) else ips
+    lookup = lambda h: resolved.get(h, [])
     fronted: List[dict] = []
     plain: List[dict] = []
     for i, n in enumerate(zap_nodes):
-        if i < _ZAP_FRONT_CHECK_LIMIT and address_changeable(n, resolve=resolve):
+        if i < _ZAP_FRONT_CHECK_LIMIT and address_changeable(n, resolve=lookup):
             fronted.append(n)
         else:
             plain.append(n)
     return fronted + plain
+
+
+# Measured zap yield by scheme (2026-12-23 publish, 22 ⚡ proven):
+# vmess 17, trojan 4, vless 1 -- yet plain priority order filled
+# the whole 800-slot zap quota from source 0 as trojan/vless with
+# ZERO vmess (local simulation on the live pool: zap pool vless
+# 17050 / vmess 2481 / trojan 1305, selected zap trojan 610 +
+# vless 190 + vmess 0); vmess zap nodes were only reached by the
+# rescue slice, which produced 22 of the 26 usable tls+CDN nodes.
+# Scheme-weighted interleave inside each CF tier fixes the mix
+# without dropping any scheme entirely.
+_ZAP_SCHEME_PATTERN = ("vmess", "vmess", "trojan", "vless")
+
+
+def _zap_pick(ordered: List[dict], cap: int, fronted_count: int) -> List[dict]:
+    """Pick up to cap zap nodes: CF-fronted tier first, scheme-
+    weighted (vmess:trojan:vless = 2:1:1) host-spread inside each
+    tier, leftovers fill in order."""
+    if cap <= 0:
+        return []
+    tiers = [ordered[:fronted_count], ordered[fronted_count:]]
+    picked: List[dict] = []
+    picked_ids = set()
+    for tier in tiers:
+        if len(picked) >= cap:
+            break
+        queues: Dict[str, List[dict]] = {}
+        for scheme in ("vmess", "trojan", "vless"):
+            queues[scheme] = _host_spread(
+                [n for n in tier if n.get("scheme") == scheme], len(tier))
+        queues["other"] = _host_spread(
+            [n for n in tier if n.get("scheme") not in queues], len(tier))
+        idx = {k: 0 for k in queues}
+        pattern = list(_ZAP_SCHEME_PATTERN) + ["other"]
+        progressed = True
+        while len(picked) < cap and progressed:
+            progressed = False
+            for scheme in pattern:
+                q = queues[scheme]
+                while idx[scheme] < len(q) and id(q[idx[scheme]]) in picked_ids:
+                    idx[scheme] += 1
+                if idx[scheme] < len(q) and len(picked) < cap:
+                    n = q[idx[scheme]]
+                    idx[scheme] += 1
+                    picked.append(n)
+                    picked_ids.add(id(n))
+                    progressed = True
+    if len(picked) < cap:
+        for n in ordered:
+            if len(picked) >= cap:
+                break
+            if id(n) not in picked_ids:
+                picked.append(n)
+                picked_ids.add(id(n))
+    return picked[:cap]
+
+
+def _zap_fronted_count(zap_nodes: List[dict], ordered: List[dict],
+                       resolve=None) -> int:
+    """How many head nodes _zap_ordered put in the CF-fronted tier.
+    Recomputed from the ordered list boundary: fronted nodes are
+    exactly those address_changeable within the checked head; the
+    resolver cache makes this cheap after _zap_ordered ran."""
+    count = 0
+    head_ids = {id(n) for n in zap_nodes[:_ZAP_FRONT_CHECK_LIMIT]}
+    for n in ordered:
+        if id(n) in head_ids and address_changeable(n, resolve=resolve):
+            count += 1
+        else:
+            break
+    return count
 
 
 def select_candidates(nodes: List[dict], cap: int, resolve=None) -> List[dict]:
@@ -709,13 +813,21 @@ def select_candidates(nodes: List[dict], cap: int, resolve=None) -> List[dict]:
     buckets: Dict[str, List[dict]] = {}
     for n in ordered:
         buckets.setdefault(_bucket(n), []).append(n)
+    zap_fronted = 0
     if buckets.get("zap_class"):
-        buckets["zap_class"] = _zap_ordered(buckets["zap_class"], resolve=resolve)
+        raw_zap = buckets["zap_class"]
+        buckets["zap_class"] = _zap_ordered(raw_zap, resolve=resolve)
+        zap_fronted = _zap_fronted_count(raw_zap, buckets["zap_class"],
+                                         resolve=resolve)
     picked: List[dict] = []
     picked_ids = set()
     for name, share in _BUCKET_QUOTAS:
         quota = max(1, int(round(cap * share)))
-        for n in _host_spread(buckets.get(name, []), quota):
+        if name == "zap_class":
+            chosen = _zap_pick(buckets.get(name, []), quota, zap_fronted)
+        else:
+            chosen = _host_spread(buckets.get(name, []), quota)
+        for n in chosen:
             picked.append(n)
             picked_ids.add(id(n))
     if len(picked) < cap:  # redistribute unused quota, zap first
@@ -723,10 +835,18 @@ def select_candidates(nodes: List[dict], cap: int, resolve=None) -> List[dict]:
             if len(picked) >= cap:
                 break
             rest = [n for n in buckets.get(name, []) if id(n) not in picked_ids]
-            for n in _host_spread(rest, cap - len(picked)):
+            if name == "zap_class":
+                chosen = _zap_pick(rest, cap - len(picked), len(rest))
+            else:
+                chosen = _host_spread(rest, cap - len(picked))
+            for n in chosen:
                 picked.append(n)
                 picked_ids.add(id(n))
-    picked.sort(key=lambda n: probe_priority(n, n.get("_src", 0)))
+    # Probe order: zap_class first (⚡ is the primary objective; a
+    # deadline cut must fall on reality/rest, never on zap), then
+    # priority order inside each class.
+    picked.sort(key=lambda n: (0 if _bucket(n) == "zap_class" else 1,
+                               probe_priority(n, n.get("_src", 0))))
     return picked[:cap]
 
 
@@ -739,7 +859,9 @@ def zap_rescue_candidates(nodes: List[dict], probed_sigs, cap: int,
             if _bucket(n) == "zap_class"
             and node_signature(n) not in probed_sigs]
     pool.sort(key=lambda n: probe_priority(n, n.get("_src", 0)))
-    return _host_spread(_zap_ordered(pool, resolve=resolve), cap)
+    ordered = _zap_ordered(pool, resolve=resolve)
+    fronted = _zap_fronted_count(pool, ordered, resolve=resolve)
+    return _zap_pick(ordered, cap, fronted)
 
 
 def collect_candidates(source_texts: List[Tuple[int, str]]) -> List[dict]:
@@ -951,13 +1073,15 @@ def probe_node(node: dict, xray_bin: str, timeout: float,
         return {"verdict": "skipped", "stage": "deadline",
                 "latency_ms": None, "setup_ms": None}
     first = probe_once(node, xray_bin, timeout)
-    # Cert-pin retry: URIs asking for allowInsecure, plus every
-    # zap_class (tls+CDN) node — public tls+CDN lists routinely carry
-    # mismatched/expired certs that apps tolerate, and 238 cert-stage
-    # failures in the 2026-12-19 starvation run killed ⚡ candidates
-    # before the swap phase. The retry still requires a real 204.
+    # Cert-pin retry only for URIs explicitly asking allowInsecure.
+    # The blanket zap_class retry (2026-12-19) is retired on measured
+    # evidence: cert_pin usable = 0 in every one of 11 sampled
+    # publishes 2026-12-20..23 while cert-stage failures ran
+    # 205-479 per cycle, each retry burning a pin fetch plus a
+    # second full probe. That time now probes more zap candidates.
+    # The retry still requires a real 204.
     if first["verdict"] == "failed" and first["stage"] == "cert" \
-            and (_wants_insecure(node) or is_swap_candidate(node)) \
+            and _wants_insecure(node) \
             and time.time() < deadline_ts:
         pin = fetch_cert_pin(node, timeout=min(10.0, timeout))
         if pin:
@@ -1178,9 +1302,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     # (150s), so fetch(<=150) + probe(<=300) + swap(<=300) stays
     # under the 900s CI job timeout.
     probe_started = time.time()
+    select_seconds = round(probe_started - cycle_started, 1)
     overall_deadline_ts = probe_started + args.total_budget
+    # Swap reserve: parallel swap attempts + 16 group workers prove
+    # ~11-30 groups in well under 150s (2026-12-23: 11 groups);
+    # the old 300s reserve starved the probe phase that actually
+    # produces ⚡ candidates (146 deadline skips that run).
+    swap_reserve = min(args.swap_budget, 150.0)
     deadline_ts = probe_started + max(
-        60.0, min(args.deadline, args.total_budget - args.swap_budget))
+        60.0, min(args.deadline, args.total_budget - swap_reserve))
+    # Probes are network-bound waits on Xray subprocesses; 48
+    # concurrent fits the runner and raises candidates probed
+    # inside the same deadline (workflow passes 32).
+    probe_concurrency = max(args.concurrency, 48)
     usable: List[dict] = []
     probed = 0
     stages: Dict[str, int] = {}
@@ -1190,7 +1324,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         """Probe one batch; append usable entries; return usable count."""
         nonlocal probed
         got = 0
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=probe_concurrency) as pool:
             futures = {pool.submit(probe_node, n, args.xray, args.timeout, deadline_ts): n
                        for n in batch}
             for fut in concurrent.futures.as_completed(futures):
@@ -1240,10 +1374,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     # ⚡ survives only where the swapped config still returns 204.
     # Swap gets every second left inside the total budget (at least
     # the reserved swap_budget when probing used its full share).
+    probe_seconds = round(time.time() - probe_started, 1)
+    swap_started = time.time()
     swap_deadline_ts = overall_deadline_ts
     flags, swap_infos, swap_meta = prove_zap(
         usable, xray_bin=args.xray, timeout=args.timeout,
-        deadline_ts=swap_deadline_ts, concurrency=args.concurrency)
+        deadline_ts=swap_deadline_ts,
+        concurrency=min(probe_concurrency, 16))
+    swap_seconds = round(time.time() - swap_started, 1)
+    # Strongest first (Omar 2026-12-23): ⚡ entries lead the list,
+    # ranked by measured swap-probe latency (the address-changed
+    # data round-trip itself), then unmarked usable by latency.
+    order = sorted(range(len(usable)), key=lambda i: (
+        0 if flags[i] else 1,
+        (swap_infos[i].get("swap_latency_ms")
+         if flags[i] and swap_infos[i].get("swap_latency_ms") is not None
+         else usable[i]["latency_ms"] or 10 ** 9)))
+    usable = [usable[i] for i in order]
+    flags = [flags[i] for i in order]
+    swap_infos = [swap_infos[i] for i in order]
     print("zap: candidates=%d (groups %d), swap-proven=%d (groups %d), "
           "skipped-deadline=%d"
           % (swap_meta["zap_candidates"], swap_meta["zap_candidate_groups"],
@@ -1278,7 +1427,10 @@ def main(argv: Optional[List[str]] = None) -> int:
             "candidates_probed": probed,
             "stages": stages,
             "budget_total_seconds": args.total_budget,
-            "budget_swap_reserved_seconds": args.swap_budget,
+            "budget_swap_reserved_seconds": swap_reserve,
+            "phase_seconds": {"fetch_select": select_seconds,
+                              "probe": probe_seconds,
+                              "swap": swap_seconds},
             "cycle_seconds": int(time.time() - cycle_started)}
     results = write_outputs(args.out_dir, usable, meta, flags=flags,
                             swap_infos=swap_infos, swap_meta=swap_meta)

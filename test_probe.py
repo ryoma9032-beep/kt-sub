@@ -373,7 +373,12 @@ class SwapProbeTests(unittest.TestCase):
         self.assertEqual(meta["swap_proven"], 1)
         self.assertEqual(meta["zap_candidates"], 1)
         self.assertEqual(infos[0]["swap_ip"], probe.SWAP_IPS[0])
-        self.assertEqual(calls, [(probe.SWAP_IPS[0], probe.SWAP_IPS[0])])
+        self.assertEqual(infos[0]["swap_latency_ms"], 120)
+        # Attempts run in parallel (bounded): all swap IPs probed,
+        # fastest proving latency recorded for strength ranking.
+        self.assertEqual(sorted(calls),
+                         [(ip, ip) for ip in
+                          probe.SWAP_IPS[:probe.MAX_SWAP_ATTEMPTS]])
         body = probe.build_subscription(usable, flags)
         self.assertIn("⚡", base64.b64decode(body).decode("utf-8"))
 
@@ -409,7 +414,7 @@ class SwapProbeTests(unittest.TestCase):
         fn, calls = self._recorder("usable")
         flags, infos, meta = probe.prove_zap([a, b], resolve=self.CF, probe_fn=fn)
         self.assertEqual(flags, [True, True])
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(calls), probe.MAX_SWAP_ATTEMPTS)
         self.assertEqual(meta["zap_candidate_groups"], 1)
         self.assertEqual(meta["swap_proven_groups"], 1)
 
@@ -422,7 +427,7 @@ class SwapProbeTests(unittest.TestCase):
         fn, calls = self._recorder("usable")
         flags, infos, meta = probe.prove_zap([a, b], resolve=self.CF, probe_fn=fn)
         self.assertEqual(flags, [True, True])
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), 2 * probe.MAX_SWAP_ATTEMPTS)
         self.assertEqual(meta["zap_candidate_groups"], 2)
 
     def test_swap_skips_own_address(self):
@@ -432,7 +437,7 @@ class SwapProbeTests(unittest.TestCase):
         fn, calls = self._recorder("usable")
         flags, infos, meta = probe.prove_zap(usable, resolve=self.CF, probe_fn=fn)
         self.assertEqual(flags, [True])
-        self.assertEqual(calls[0][1], probe.SWAP_IPS[1])
+        self.assertNotIn(probe.SWAP_IPS[0], [c[1] for c in calls])
 
     def test_swapped_node_changes_only_address(self):
         node = probe.parse_uri(VLESS_XHTTP)  # explicit sni/host present
@@ -534,9 +539,9 @@ class ZapSelectionFixTests(unittest.TestCase):
         zap = [n for n in picked if probe.is_swap_candidate(n)]
         reality = [n for n in picked if probe.node_security(n) == "reality"]
         fronted = [n for n in zap if probe.address_changeable(n, resolve=resolve)]
-        self.assertGreaterEqual(len(zap), 95)        # 50% quota = 100
-        self.assertLessEqual(len(reality), 45)       # 20% quota, fill-last
-        self.assertGreaterEqual(len(fronted), 95)    # CF-fronted first
+        self.assertGreaterEqual(len(zap), 125)       # 65% quota = 130
+        self.assertLessEqual(len(reality), 35)       # 15% quota, fill-last
+        self.assertGreaterEqual(len(fronted), 125)   # CF-fronted first
 
     def test_swap_probe_runs_on_non_fronted_tls_ws(self):
         # Candidacy widened: a usable tls+ws node whose front host does
@@ -611,9 +616,30 @@ class ZapSelectionFixTests(unittest.TestCase):
         self.assertEqual(probe.zap_rescue_candidates(nodes, all_sigs, 8,
                                                      resolve=resolve), [])
 
-    def test_cert_retry_for_zap_class_without_insecure_flag(self):
+    def test_no_cert_retry_for_zap_class_without_insecure_flag(self):
+        # Retired 2026-12-23 on measured evidence: cert_pin usable
+        # was 0 in 11 sampled publishes while cert retries burned
+        # probe time. Only explicit allowInsecure URIs retry.
         node = probe.parse_uri(TROJAN_WS)  # tls+ws, no allowInsecure
         self.assertFalse(probe._wants_insecure(node))
+        calls = []
+        orig_once, orig_pin = probe.probe_once, probe.fetch_cert_pin
+        def fake_once(n, xray_bin, timeout, cert_pin=""):
+            calls.append(cert_pin)
+            return {"verdict": "failed", "stage": "cert",
+                    "latency_ms": None, "setup_ms": None}
+        probe.probe_once = fake_once
+        probe.fetch_cert_pin = lambda n, timeout=10.0: "ab" * 32
+        try:
+            res = probe.probe_node(node, "xray", 5.0, 9999999999.0)
+        finally:
+            probe.probe_once, probe.fetch_cert_pin = orig_once, orig_pin
+        self.assertEqual(res["verdict"], "failed")
+        self.assertEqual(len(calls), 1)
+
+    def test_cert_retry_kept_for_allow_insecure(self):
+        node = probe.parse_uri(TROJAN_WS.replace("#sample-ws", "&allowInsecure=1#sample-ws"))
+        self.assertTrue(probe._wants_insecure(node))
         calls = []
         orig_once, orig_pin = probe.probe_once, probe.fetch_cert_pin
         def fake_once(n, xray_bin, timeout, cert_pin=""):
@@ -632,6 +658,40 @@ class ZapSelectionFixTests(unittest.TestCase):
         self.assertEqual(res["verdict"], "usable")
         self.assertTrue(res.get("cert_pin"))
         self.assertEqual(len(calls), 2)
+
+    def test_zap_selection_scheme_mix_and_zap_first(self):
+        # 2026-12-23 measured: vmess produced 17 of 22 proven ⚡,
+        # but priority order filled zap quota with zero vmess.
+        # Scheme-weighted pick must include vmess heavily, and zap
+        # nodes must lead probe order (deadline cuts reality first).
+        import base64 as b64, json as js
+        nodes = []
+        for i in range(400):
+            nodes.append(self._node(
+                "trojan://pw@tj%d.example.net:443?security=tls&type=ws"
+                "&host=tj%d.example.net&sni=tj%d.example.net&path=/ws#n"
+                % (i, i, i), src=0))
+        for i in range(400):
+            obj = {"v": "2", "ps": "n", "add": "vm%d.example.net" % i,
+                   "port": "443", "id": UUID, "aid": "0", "scy": "auto",
+                   "net": "ws", "type": "none",
+                   "host": "vm%d.example.net" % i, "path": "/ws",
+                   "tls": "tls", "sni": "vm%d.example.net" % i}
+            uri = "vmess://" + b64.b64encode(
+                js.dumps(obj).encode()).decode()
+            nodes.append(self._node(uri, src=5))
+        for i in range(400):
+            nodes.append(self._node(VLESS_REALITY.replace(
+                "203.0.113.10", "203.0.113.%d" % (i % 250 + 1)).replace(
+                "abcd", "s%04d" % i), src=1))
+        picked = probe.select_candidates(
+            nodes, 200, resolve=lambda h: ["104.20.41.120"])
+        zap = [n for n in picked if probe.is_swap_candidate(n)]
+        vmess_zap = [n for n in zap if n["scheme"] == "vmess"]
+        self.assertGreaterEqual(len(zap), 125)
+        self.assertGreaterEqual(len(vmess_zap), 50)
+        self.assertTrue(all(probe.is_swap_candidate(n)
+                            for n in picked[:len(zap)]))
 
     def test_results_carry_reason_and_transport(self):
         with tempfile.TemporaryDirectory() as d:
