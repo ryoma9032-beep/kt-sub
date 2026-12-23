@@ -120,7 +120,7 @@ class XrayConfigTests(unittest.TestCase):
         self.assertEqual(ss["xhttpSettings"]["host"], "cdn.example.net")
         self.assertEqual(ss["xhttpSettings"]["mode"], "auto")
         self.assertEqual(ss["tlsSettings"]["serverName"], "cdn.example.net")
-        self.assertEqual(out["settings"]["vnext"][0]["address"], "node1.example.net")
+        self.assertEqual(out["settings"]["address"], "node1.example.net")
 
     def test_reality_settings(self):
         out = self._cfg(VLESS_REALITY)["outbounds"][0]
@@ -128,13 +128,13 @@ class XrayConfigTests(unittest.TestCase):
         self.assertEqual(ss["security"], "reality")
         self.assertEqual(ss["realitySettings"]["publicKey"], "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
         self.assertEqual(ss["realitySettings"]["shortId"], "abcd")
-        user = out["settings"]["vnext"][0]["users"][0]
+        user = out["settings"]
         self.assertEqual(user["flow"], "xtls-rprx-vision")
 
     def test_trojan_ws_settings(self):
         out = self._cfg(TROJAN_WS)["outbounds"][0]
         self.assertEqual(out["protocol"], "trojan")
-        self.assertEqual(out["settings"]["servers"][0]["password"], "test-password")
+        self.assertEqual(out["settings"]["password"], "test-password")
         self.assertEqual(out["streamSettings"]["wsSettings"]["path"], "/ws")
         # WS needs HTTP/1.1 in ALPN even when the URI lists only h2.
         self.assertIn("http/1.1", out["streamSettings"]["tlsSettings"].get("alpn", ["http/1.1"]))
@@ -142,7 +142,7 @@ class XrayConfigTests(unittest.TestCase):
     def test_vmess_settings(self):
         out = self._cfg(vmess_uri())["outbounds"][0]
         self.assertEqual(out["protocol"], "vmess")
-        user = out["settings"]["vnext"][0]["users"][0]
+        user = out["settings"]
         self.assertEqual(user["id"], UUID)
         self.assertEqual(out["streamSettings"]["wsSettings"]["host"], "node3.example.net")
 
@@ -440,10 +440,10 @@ class SwapProbeTests(unittest.TestCase):
         self.assertEqual(swapped["host"], "104.16.132.229")
         orig = probe.build_outbound(node)
         new = probe.build_outbound(swapped)
-        self.assertEqual(new["settings"]["vnext"][0]["address"], "104.16.132.229")
+        self.assertEqual(new["settings"]["address"], "104.16.132.229")
         self.assertEqual(new["streamSettings"], orig["streamSettings"])
-        self.assertEqual(new["settings"]["vnext"][0]["users"],
-                         orig["settings"]["vnext"][0]["users"])
+        self.assertEqual({k: v for k, v in new["settings"].items() if k != "address"},
+                         {k: v for k, v in orig["settings"].items() if k != "address"})
 
     def test_swapped_node_pins_sni_from_domain(self):
         # No sni/host params: the domain address IS the server name.
@@ -455,7 +455,7 @@ class SwapProbeTests(unittest.TestCase):
         swapped = probe.swapped_node(node, "104.16.132.229")
         self.assertEqual(swapped["params"]["sni"], "edge.example.org")
         out = probe.build_outbound(swapped)
-        self.assertEqual(out["settings"]["vnext"][0]["address"], "104.16.132.229")
+        self.assertEqual(out["settings"]["address"], "104.16.132.229")
         self.assertEqual(out["streamSettings"]["tlsSettings"]["serverName"],
                          "edge.example.org")
 
@@ -469,7 +469,7 @@ class SwapProbeTests(unittest.TestCase):
         self.assertEqual(swapped["host"], "172.66.40.1")
         self.assertEqual(swapped["sni"], "node3.example.net")
         out = probe.build_outbound(swapped)
-        self.assertEqual(out["settings"]["vnext"][0]["address"], "172.66.40.1")
+        self.assertEqual(out["settings"]["address"], "172.66.40.1")
         self.assertEqual(out["streamSettings"]["tlsSettings"]["serverName"],
                          "node3.example.net")
 

@@ -522,19 +522,22 @@ def build_outbound(node: dict, cert_pin: str = "") -> dict:
     the runner dials the node itself)."""
     scheme = node["scheme"]
     host, port = node["host"], node["port"]
+    # Flat outbound settings: Xray-core 26.12.22 (2026-12-22) refuses the
+    # nested vnext/servers lists; flat form is accepted since 25.10.15.
     if scheme == "vless":
-        user = {"id": node.get("uuid", ""),
-                "encryption": (node.get("params") or {}).get("encryption") or "none"}
+        settings = {"address": host, "port": port,
+                    "id": node.get("uuid", ""),
+                    "encryption": (node.get("params") or {}).get("encryption") or "none"}
         if node.get("flow"):
-            user["flow"] = node["flow"]
-        settings = {"vnext": [{"address": host, "port": port, "users": [user]}]}
+            settings["flow"] = node["flow"]
     elif scheme == "vmess":
-        settings = {"vnext": [{"address": host, "port": port, "users": [
-            {"id": node.get("uuid", ""), "alterId": node.get("alter_id", 0),
-             "security": node.get("scy", "auto")}]}]}
+        settings = {"address": host, "port": port,
+                    "id": node.get("uuid", ""),
+                    "alterId": node.get("alter_id", 0),
+                    "security": node.get("scy", "auto")}
     elif scheme == "trojan":
-        settings = {"servers": [{"address": host, "port": port,
-                                 "password": node.get("password", "")}]}
+        settings = {"address": host, "port": port,
+                    "password": node.get("password", "")}
     else:
         raise ValueError("unsupported scheme: %s" % scheme)
     return {"tag": "proxy", "protocol": scheme, "settings": settings,
