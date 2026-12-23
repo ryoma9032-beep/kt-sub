@@ -1,15 +1,15 @@
 {
- "generated_at": "2026-12-23T02:38:01.931418+00:00",
+ "generated_at": "2026-12-23T03:37:15.989782+00:00",
  "version": "1.3.0",
  "sources_total": 20,
  "sources_fetched": 20,
  "fetch_errors": 0,
- "candidates_total": 39551,
+ "candidates_total": 39524,
  "candidates_selected": 1600,
  "selected_by_security": {
   "reality": 320,
-  "tls": 1052,
-  "none": 228
+  "tls": 1053,
+  "none": 227
  },
  "candidates_by_transport": {
   "selected": {
@@ -18,12 +18,12 @@
    "reality/xhttp": 128,
    "reality/tcp": 3,
    "tls/ws": 800,
-   "tls/tcp": 251,
+   "tls/tcp": 252,
    "tls/udp": 1,
    "none/ws": 131,
    "none/grpc": 1,
    "none/httpupgrade": 1,
-   "none/tcp": 85,
+   "none/tcp": 84,
    "none/http": 8,
    "none/raw": 1,
    "none/none": 1
@@ -36,12 +36,12 @@
  "candidates_probed": 3200,
  "stages": {
   "reality": 12,
-  "xray_start": 3118,
-  "transport": 70
+  "transport": 79,
+  "xray_start": 3109
  },
  "budget_total_seconds": 600.0,
  "budget_swap_reserved_seconds": 300.0,
- "cycle_seconds": 401,
+ "cycle_seconds": 872,
  "usable_count": 0,
  "cdn_count": 0,
  "swap_proven": 0,
