@@ -1407,7 +1407,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     selected = select_candidates(candidates, args.max_candidates)
     # Kaser is Omar's own source: always probe every Kaser node.
     sel_sigs = {node_signature(n) for n in selected}
-    selected = [n for n in candidates if n.get("_kaser")] + \
+    selected = [n for n in candidates if n.get("_kaser")][:100] + \
         [n for n in selected if not n.get("_kaser")]
     selected = selected[:max(args.max_candidates, sum(1 for n in candidates if n.get("_kaser")))]
     print("candidates: %d unique, %d selected" % (len(candidates), len(selected)))

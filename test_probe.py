@@ -742,3 +742,11 @@ class KaserSourceTests(unittest.TestCase):
         pt = bytes.fromhex("00112233445566778899aabbccddeeff")
         self.assertEqual(probe._aes_block(pt, probe._expand_key(key)).hex(),
                          "8ea2b7ca516745bfeafc49904b496089")
+class KaserFailSafeTests(unittest.TestCase):
+    def test_last_good_preserved_when_no_usable(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as d:
+            open(os.path.join(d,"subscription.txt"),"w").write("LASTGOOD\n")
+            r=probe.write_outputs(d,[],{"generated_at":"x"},flags=[])
+            self.assertTrue(r["preserved_previous_subscription"])
+            self.assertEqual(open(os.path.join(d,"subscription.txt")).read().strip(),"LASTGOOD")
