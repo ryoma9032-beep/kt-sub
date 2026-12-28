@@ -34,6 +34,7 @@ import argparse
 import base64
 import concurrent.futures
 import hashlib
+import hmac
 import ipaddress
 import json
 import os
@@ -876,7 +877,10 @@ def collect_candidates(source_texts: List[Tuple[int, str]]) -> List[dict]:
             sig = node_signature(node)
             if sig not in by_sig:
                 node["_src"] = src_idx
+                node["_kaser"] = src_idx < 0
                 by_sig[sig] = node
+            elif src_idx < 0:
+                by_sig[sig]["_kaser"] = True
     return list(by_sig.values())
 
 
@@ -1101,7 +1105,8 @@ def display_name(node: dict, rank: int, latency_ms: int,
     alone never grants ⚡. The app keys its address-change feature off
     that prefix and re-tests the swap live, so the mark must be earned
     by a real swapped-address 204, not by CF-fronting alone."""
-    prefix = "\u200e⚡ " if cdn else ""  # LRM first: ⚡ renders left of KT in RTL UIs (Omar 2026-12-19); primary parity
+    marks = ("☠️" if node.get("_kaser") else "") + ("⚡" if cdn else "")
+    prefix = "\u200e" + marks + " " if marks else ""
     return "%sKT %s %d %.1fs" % (prefix, node["scheme"], rank, latency_ms / 1000.0)
 
 
@@ -1183,6 +1188,8 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
     for u in usable:
         by_scheme[u["node"]["scheme"]] = by_scheme.get(u["node"]["scheme"], 0) + 1
     results["usable_by_scheme"] = by_scheme
+    results["kaser_count"] = sum(1 for u in usable if u["node"].get("_kaser"))
+    results["kaser_zap_count"] = sum(1 for i, u in enumerate(usable) if u["node"].get("_kaser") and flags[i])
     results["preserved_previous_subscription"] = preserved
     results["nodes"] = [
         {"rank": rank,
@@ -1197,6 +1204,7 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
          "cf_fronted": 1 if swap_infos[i].get("cf_fronted") else 0,
          "swap_proven": 1 if swap_infos[i].get("swap_proven") else 0,
          "swap_ip": swap_infos[i].get("swap_ip"),
+         "kaser": 1 if u["node"].get("_kaser") else 0,
          "fingerprint": fingerprint(u["node"]["uri"]),
          "uri": rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])}
         for i, (u, rank) in enumerate(_ranked(usable))]
@@ -1213,6 +1221,105 @@ def fetch_source(url: str, timeout: float = 25.0) -> str:
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read(6 * 1024 * 1024)
     return raw.decode("utf-8", "replace")
+
+
+
+# --- Kaser source (Omar + friend Kaser's own service) ---------------------
+# Signed /sub pull + AES-GCM envelope, same method as owner's kaser_pull.
+# Runs inside kt publisher so PhantomTunnel needs no app update: Kaser
+# nodes enter the permanent subscription marked ☠️; ⚡ only via prove_zap.
+KASER_BASE = "https://kaser-vpn-tunnel.www-zozoatya.workers.dev"
+_KASER_PARTS = [
+    (0x77,0xec,0x1f,0xdd,0x1c,0x98,0x37,0xa6),(0x98,0xa7,0x5e,0x6e,0xff,0x31,0x67,0xf8),
+    (0xab,0x59,0xe3,0x04,0x1a,0x0d,0xd6,0xfe),(0xd0,0x88,0xd6,0x74,0x24,0xa0,0x8e,0x65),
+    (0x41,0x13,0x2d,0xae,0x1a,0xb9,0x70,0xce),(0x6d,0xbc,0x3e,0x33,0x06,0x59,0x77,0x8d),
+    (0x80,0x21,0x7a,0x31,0xca,0x5a,0xc0,0x1b),(0x65,0x7e,0x25,0xab,0x78,0x86,0x12,0x31)]
+def _kaser_key() -> bytes:
+    k = bytearray()
+    for i in range(0, 8, 2):
+        k += bytes(a ^ b for a, b in zip(_KASER_PARTS[i], _KASER_PARTS[i+1]))
+    return bytes(k)
+
+def _gf_mul8(a,b):
+    p=0
+    for _ in range(8):
+        if b&1: p^=a
+        a=((a<<1)^0x1b)&0xff if a&0x80 else a<<1
+        b>>=1
+    return p
+def _sbox_val(x):
+    # AES sbox via GF inverse + affine
+    inv=0
+    if x:
+        inv=1
+        for _ in range(254): inv=_gf_mul8(inv,x)
+        inv=_gf_mul8(inv,1)  # x^254
+    s=inv
+    for i in range(1,5): s ^= ((inv<<i)|(inv>>(8-i)))&0xff
+    return (s ^ 0x63) & 0xff
+_SBOX=[_sbox_val(i) for i in range(256)]
+_RCON=(1,2,4,8,16,32,64,128,27,54)
+def _aes_block(block,w):
+    s=[[block[r+4*c] for c in range(4)] for r in range(4)]
+    def ark(rnd):
+        for c in range(4):
+            for r in range(4): s[r][c]^=w[rnd*4+c][r]
+    ark(0)
+    for rnd in range(1,15):
+        for r in range(4):
+            for c in range(4): s[r][c]=_SBOX[s[r][c]]
+        for r in range(1,4): s[r]=s[r][r:]+s[r][:r]
+        if rnd!=14:
+            for c in range(4):
+                a=[s[r][c] for r in range(4)]
+                s[0][c]=_gf_mul8(a[0],2)^_gf_mul8(a[1],3)^a[2]^a[3]
+                s[1][c]=a[0]^_gf_mul8(a[1],2)^_gf_mul8(a[2],3)^a[3]
+                s[2][c]=a[0]^a[1]^_gf_mul8(a[2],2)^_gf_mul8(a[3],3)
+                s[3][c]=_gf_mul8(a[0],3)^a[1]^a[2]^_gf_mul8(a[3],2)
+        ark(rnd)
+    return bytes(s[r][c] for c in range(4) for r in range(4))
+def _expand_key(key):
+    w=[list(key[i*4:i*4+4]) for i in range(8)]
+    for i in range(8,60):
+        t=w[i-1][:]
+        if i%8==0:
+            t=t[1:]+t[:1]; t=[_SBOX[x] for x in t]; t[0]^=_RCON[i//8-1]
+        elif i%8==4:
+            t=[_SBOX[x] for x in t]
+        w.append([w[i-8][j]^t[j] for j in range(4)])
+    return w
+def _gf128(x,y):
+    z=0; v=y
+    for i in range(127,-1,-1):
+        if (x>>i)&1: z^=v
+        v=(v>>1)^(0xe1<<120) if v&1 else v>>1
+    return z
+def _aes_gcm_decrypt(key,nonce,ct_tag):
+    w=_expand_key(key); c=ct_tag[:-16]; tag=ct_tag[-16:]
+    h=int.from_bytes(_aes_block(b"\0"*16,w),"big")
+    def pad(b): return b+b"\0"*((-len(b))%16)
+    data=pad(c)+ (0).to_bytes(8,"big")+(len(c)*8).to_bytes(8,"big")
+    y=0
+    for i in range(0,len(data),16):
+        y=_gf128(y^int.from_bytes(data[i:i+16],"big"),h)
+    calc=(int.from_bytes(_aes_block(nonce+b"\0\0\0\x01",w),"big")^y).to_bytes(16,"big")
+    if not hmac.compare_digest(calc,tag): raise ValueError("kaser gcm tag")
+    out=bytearray(); ctr=2
+    for i in range(0,len(c),16):
+        ks=_aes_block(nonce+ctr.to_bytes(4,"big"),w)
+        out+=bytes(a^b for a,b in zip(c[i:i+16],ks)); ctr+=1
+    return bytes(out)
+def fetch_kaser(timeout: float = 25.0) -> str:
+    key=_kaser_key(); ts=str(int(time.time()))
+    sig=hmac.new(key,("GET:/sub:"+ts).encode(),hashlib.sha256).hexdigest()
+    req=urllib.request.Request(KASER_BASE+"/sub",headers={
+        "User-Agent":"okhttp/4.12","Accept":"application/json",
+        "X-Kaser-Ts":ts,"X-Kaser-Sig":sig})
+    with urllib.request.urlopen(req,timeout=timeout) as resp:
+        j=json.loads(resp.read(6*1024*1024).decode("utf-8","replace"))
+    if not j.get("ok"): raise ValueError("kaser ok=false")
+    raw=base64.b64decode(j["d"])
+    return _aes_gcm_decrypt(key,raw[:12],raw[12:]).decode("utf-8","replace")
 
 
 def load_sources(path: str) -> List[str]:
@@ -1279,6 +1386,14 @@ def main(argv: Optional[List[str]] = None) -> int:
                   % (FETCH_CAP_SECONDS, len(pending), pending))
     texts.sort(key=lambda t: t[0])
     print("sources fetched: %d/%d" % (len(texts), len(urls)))
+    kaser_fetched = 0
+    try:
+        kaser_text = fetch_kaser()
+        kaser_fetched = len(extract_uris(kaser_text))
+        texts.insert(0, (-1, kaser_text))
+        print("kaser fetched: %d configs" % kaser_fetched)
+    except Exception as exc:
+        print("kaser fetch failed: %s" % type(exc).__name__)
     if not texts:
         meta = {"generated_at": generated_at, "version": VERSION,
                 "sources_total": len(urls), "sources_fetched": 0,
@@ -1290,6 +1405,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     candidates = collect_candidates(texts)
     selected = select_candidates(candidates, args.max_candidates)
+    # Kaser is Omar's own source: always probe every Kaser node.
+    sel_sigs = {node_signature(n) for n in selected}
+    selected = [n for n in candidates if n.get("_kaser")] + \
+        [n for n in selected if not n.get("_kaser")]
+    selected = selected[:max(args.max_candidates, sum(1 for n in candidates if n.get("_kaser")))]
     print("candidates: %d unique, %d selected" % (len(candidates), len(selected)))
 
     # One clock for the whole step: the swap (⚡) phase must fit inside
@@ -1415,6 +1535,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     meta = {"generated_at": generated_at, "version": VERSION,
             "sources_total": len(urls), "sources_fetched": len(texts),
             "fetch_errors": fetch_errors,
+            "kaser_fetched": kaser_fetched,
             "candidates_total": len(candidates),
             "candidates_selected": len(selected),
             "selected_by_security": selected_by_security,

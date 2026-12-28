@@ -727,3 +727,18 @@ class SourcesFileTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+class KaserSourceTests(unittest.TestCase):
+    def test_kaser_mark_and_zap_only_when_proven(self):
+        uri = "vless://11111111-1111-1111-1111-111111111111@example.com:443?security=tls&type=ws&host=example.com&path=%2F#x"
+        nodes = probe.collect_candidates([(-1, uri), (0, uri)])
+        self.assertEqual(len(nodes), 1)
+        self.assertTrue(nodes[0]["_kaser"])
+        self.assertIn("☠️", probe.display_name(nodes[0], 1, 100, cdn=False))
+        self.assertNotIn("⚡", probe.display_name(nodes[0], 1, 100, cdn=False))
+        self.assertIn("☠️⚡", probe.display_name(nodes[0], 1, 100, cdn=True))
+    def test_aes_known_vector(self):
+        key = bytes.fromhex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")
+        pt = bytes.fromhex("00112233445566778899aabbccddeeff")
+        self.assertEqual(probe._aes_block(pt, probe._expand_key(key)).hex(),
+                         "8ea2b7ca516745bfeafc49904b496089")
