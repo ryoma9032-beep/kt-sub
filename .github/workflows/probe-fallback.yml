@@ -78,13 +78,30 @@ jobs:
         run: |
           git config user.name "kt-probe-fallback"
           git config user.email "kt-probe-fallback@users.noreply.github.com"
+          [ -f probe_state.json ] || echo '{}' > probe_state.json
           git add subscription.txt results.json probe_state.json
           if git diff --cached --quiet; then
             echo "No changes to commit."
-          else
-            git commit -m "fallback probe: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            git push
+            exit 0
           fi
+          git commit -m "fallback probe: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          for attempt in 1 2 3; do
+            if ! git pull --rebase origin main; then
+              git checkout --theirs -- subscription.txt results.json probe_state.json || true
+              git add subscription.txt results.json probe_state.json
+              GIT_EDITOR=true git rebase --continue || git rebase --skip || true
+            fi
+            if git push origin HEAD:main; then
+              echo "Pushed on attempt $attempt"
+              exit 0
+            fi
+            echo "Push failed on attempt $attempt"
+            if [ "$attempt" -lt 3 ]; then
+              sleep $((attempt * 10))
+            fi
+          done
+          echo "Failed to push after 3 attempts" >&2
+          exit 1
 
       - name: Summary
         if: steps.guard.outputs.run == 'true'
