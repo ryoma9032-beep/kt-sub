@@ -51,7 +51,7 @@ jobs:
       - name: Download Xray
         if: steps.guard.outputs.run == 'true'
         run: |
-          curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip
+          curl -fsSL -o xray.zip https://github.com/XTLS/Xray-core/releases/download/v26.12.22/Xray-linux-64.zip
           unzip -o xray.zip xray
           chmod +x xray
           ./xray version
