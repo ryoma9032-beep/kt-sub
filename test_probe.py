@@ -881,3 +881,63 @@ class KaserStagesTests(unittest.TestCase):
             ks = probe.build_kaser_stages({}, [], set(), fetched=14)
             r2 = probe.write_outputs(d, [], {"kaser_stages": ks}, flags=[])
             self.assertEqual(r2["kaser_stages"]["fetched"], 14)
+
+class QualityPurificationTests(unittest.TestCase):
+    def _e(self, host, lat=200, n=0, ok=0, kaser=False, stage="data", lastok=0):
+        node = probe.parse_uri(
+            "vless://%s@%s:443?security=tls&type=ws&host=%s&path=%%2F#x"
+            % (UUID, host, host))
+        node["_kaser"] = kaser
+        return {"node": node, "latency_ms": lat, "stage": stage,
+                "history_n": n, "history_ok": ok, "lastok": lastok}
+
+    def test_wilson_one_shot_below_veteran(self):
+        self.assertLess(probe._wilson_lower(1, 1), probe._wilson_lower(9, 10))
+
+    def test_kaser_zap_first_and_veteran_before_one_shot(self):
+        one = self._e("one.example.com", lat=50, n=1, ok=1)
+        vet = self._e("vet.example.com", lat=800, n=10, ok=9)
+        kas = self._e("kas.example.com", lat=900, n=1, ok=1, kaser=True)
+        rest = self._e("rest.example.com", lat=10, n=10, ok=10)
+        usable = [one, vet, kas, rest]
+        flags = [True, True, True, False]
+        infos = [{"swap_latency_ms": u["latency_ms"]} for u in usable]
+        out, _f, _i, stats = probe.purify_and_rank(usable, flags, infos, now=10000)
+        hosts = [u["node"]["host"] for u in out]
+        self.assertEqual(hosts, ["kas.example.com", "vet.example.com",
+                                 "one.example.com", "rest.example.com"])
+        self.assertEqual(out[1]["quality_tier"], "elite")
+        self.assertIn("quality_criteria", stats)
+
+    def test_carried_low_rate_and_slow_dropped_kaser_kept(self):
+        st = probe.load_probe_state("/nonexistent/x.json")
+        def keep(host, n, ok, lat, kaser=False):
+            e = self._e(host, kaser=kaser)
+            st["kept"][probe.node_signature(e["node"])] = {
+                "uri": e["node"]["uri"], "scheme": "vless", "n": n, "ok": ok,
+                "cf": 0, "lat": lat, "lastok": 9000, "kaser": 1 if kaser else 0}
+        keep("good.example.com", 10, 9, 300)
+        keep("low.example.com", 10, 3, 300)
+        keep("slow.example.com", 10, 10, 9000)
+        keep("kas.example.com", 10, 3, 9000, kaser=True)
+        carried = probe.carried_kept_entries(st, set(), now=10000)
+        hosts = {u["node"]["host"] for u in carried}
+        self.assertEqual(hosts, {"good.example.com", "kas.example.com"})
+
+    def test_cap_cuts_weakest_kaser_exempt(self):
+        usable = [self._e("h%d.example.com" % i, lat=100 + i, n=10, ok=10)
+                  for i in range(5)]
+        usable.append(self._e("kas.example.com", lat=9999, kaser=True))
+        flags = [False] * len(usable)
+        infos = [{} for _ in usable]
+        old = probe.MAX_PUBLISHED_PER_PROTOCOL
+        probe.MAX_PUBLISHED_PER_PROTOCOL = 3
+        try:
+            out, _f, _i, stats = probe.purify_and_rank(
+                usable, flags, infos, now=10000)
+        finally:
+            probe.MAX_PUBLISHED_PER_PROTOCOL = old
+        hosts = [u["node"]["host"] for u in out]
+        self.assertIn("kas.example.com", hosts)
+        self.assertNotIn("h4.example.com", hosts)
+        self.assertEqual(stats["quality_dropped_cap"], 2)
