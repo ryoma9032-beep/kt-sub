@@ -37,6 +37,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import math
 import os
 import re
 import shutil
@@ -821,6 +822,17 @@ RETEST_AFTER_S = 3600      # c10: kept nodes re-tested hourly (cycle is ~2h)
 DROP_AFTER_FAILS = 2       # c10: consecutive failures before drop+ban
 MAX_KEPT_PER_PROTOCOL = 300
 CARRY_MAX_AGE_S = 21600    # carried kept node must have proved data <6h ago
+# Omar purification (29 Dec): quantity only from proven working nodes;
+# carried entries are the dilution risk, so they face explicit floors.
+QUALITY_MIN_CARRIED_OK_RATE = 0.5   # applies once history n>=4
+QUALITY_MAX_CARRIED_LATENCY_MS = 5000
+QUALITY_ELITE_MIN_TESTS = 3
+QUALITY_ELITE_MIN_OK_RATE = 0.8
+QUALITY_ELITE_MAX_LATENCY_MS = 2500
+QUALITY_PROVEN_MIN_TESTS = 2
+QUALITY_PROVEN_MIN_OK_RATE = 2.0 / 3.0
+QUALITY_FAST_MS = 1000
+MAX_PUBLISHED_PER_PROTOCOL = 300    # quality-first cap; Kaser exempt
 
 def _state_rank(node: dict, state: Optional[dict]) -> int:
     if not state:
@@ -929,22 +941,125 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None):
     now = now or int(time.time())
     out = []
     for sig, h in (state.get("kept") or {}).items():
-        if sig in probed_sigs or h.get("cf", 0): continue
+        if sig in probed_sigs: continue
         if now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
+        kaser = bool(h.get("kaser"))
+        n_hist = int(h.get("n", 0) or 0); ok_hist = int(h.get("ok", 0) or 0)
+        rate = ok_hist / max(1, n_hist)
+        lat = h.get("lat")
+        if not kaser:
+            # No dead/unstable dilution: a carried node must be on a
+            # clean streak, not slow, and (with enough history) at
+            # least half successful. Kaser is exempt: Omar's own
+            # source is re-probed every cycle and never silently lost.
+            if h.get("cf", 0): continue
+            if lat is None or lat > QUALITY_MAX_CARRIED_LATENCY_MS: continue
+            if n_hist >= 4 and rate < QUALITY_MIN_CARRIED_OK_RATE: continue
         node = parse_uri(h.get("uri", ""))
         if node is None: continue
-        node["_kaser"] = bool(h.get("kaser"))
+        node["_kaser"] = kaser
         node["_carried"] = True
         out.append({"node": node, "verdict": "usable",
-                    "latency_ms": h.get("lat") or 9999, "setup_ms": None,
-                    "stage": "carried",
-                    "ok_rate": h.get("ok", 0) / max(1, h.get("n", 1))})
+                    "latency_ms": lat or 9999, "setup_ms": None,
+                    "stage": "carried", "ok_rate": rate,
+                    "history_n": n_hist, "history_ok": ok_hist,
+                    "lastok": h.get("lastok", 0)})
     out.sort(key=lambda u: (-u["ok_rate"], u["latency_ms"]))
     capped, counts = [], {}
     for u in out:
         p = u["node"]["scheme"]; counts[p] = counts.get(p, 0) + 1
         if counts[p] <= MAX_KEPT_PER_PROTOCOL: capped.append(u)
     return capped
+
+
+def _wilson_lower(ok: int, n: int) -> float:
+    """Wilson 95% lower bound: 1/1 must not outrank a proven 9/10."""
+    if n <= 0: return 0.0
+    z = 1.96; phat = ok / n
+    denom = 1 + z * z / n
+    centre = phat + z * z / (2 * n)
+    spread = z * math.sqrt((phat * (1 - phat) + z * z / (4 * n)) / n)
+    return max(0.0, (centre - spread) / denom)
+
+def quality_profile(entry: dict, state: Optional[dict] = None,
+                    now: Optional[int] = None) -> dict:
+    now = now or int(time.time())
+    h = ((state or {}).get("kept") or {}).get(node_signature(entry["node"]))
+    if h:
+        n_hist = int(h.get("n", 0) or 0); ok_hist = int(h.get("ok", 0) or 0)
+        lastok = int(h.get("lastok", 0) or 0)
+    else:
+        n_hist = int(entry.get("history_n", 0) or 0)
+        ok_hist = int(entry.get("history_ok", 0) or 0)
+        lastok = int(entry.get("lastok", 0) or 0)
+    carried = entry.get("stage") == "carried" or bool(entry["node"].get("_carried"))
+    age = max(0, now - lastok) if (carried and lastok) else 0
+    rate = ok_hist / max(1, n_hist)
+    lat = entry.get("latency_ms")
+    if (n_hist >= QUALITY_ELITE_MIN_TESTS and rate >= QUALITY_ELITE_MIN_OK_RATE
+            and lat is not None and lat <= QUALITY_ELITE_MAX_LATENCY_MS):
+        qclass, tier = 0, "elite"
+    elif (n_hist >= QUALITY_PROVEN_MIN_TESTS
+            and rate >= QUALITY_PROVEN_MIN_OK_RATE
+            and lat is not None and lat <= QUALITY_MAX_CARRIED_LATENCY_MS):
+        qclass, tier = 1, "proven"
+    elif not carried and lat is not None and lat <= QUALITY_FAST_MS:
+        qclass, tier = 2, "fresh_fast"
+    elif not carried:
+        qclass, tier = 3, "fresh"
+    elif rate >= QUALITY_MIN_CARRIED_OK_RATE:
+        qclass, tier = 4, "carried"
+    else:
+        qclass, tier = 5, "weak"
+    return {"n": n_hist, "ok": ok_hist, "ok_rate": round(rate, 4),
+            "wilson": round(_wilson_lower(ok_hist, n_hist), 4),
+            "age_s": age, "carried": carried,
+            "quality_class": qclass, "quality_tier": tier}
+
+def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
+    """Omar order: only data-proven working nodes publish. Lead with
+    Kaser ☠️⚡, then ⚡, then Kaser ☠️, then the rest; inside each,
+    elite/proven history before one-shot fresh, Wilson stability,
+    effective (swap) latency, then proof freshness. Above the
+    per-protocol cap the weakest are cut (Kaser exempt); under it,
+    weak-but-proven fresh nodes stay last instead of diluting top."""
+    now = now or int(time.time())
+    rows = []
+    for i, entry in enumerate(usable):
+        prof = quality_profile(entry, state=state, now=now)
+        entry.update({"ok_rate": prof["ok_rate"], "history_n": prof["n"],
+                      "history_ok": prof["ok"], "proof_age_s": prof["age_s"],
+                      "quality_tier": prof["quality_tier"],
+                      "quality_wilson": prof["wilson"]})
+        zap = bool(flags[i]); kaser = bool(entry["node"].get("_kaser"))
+        group = 0 if (kaser and zap) else 1 if zap else 2 if kaser else 3
+        swap_lat = (swap_infos[i].get("swap_latency_ms")
+                    if zap and i < len(swap_infos) else None)
+        eff_lat = swap_lat if swap_lat is not None else entry.get("latency_ms")
+        key = (group, prof["quality_class"], -prof["wilson"],
+               eff_lat if eff_lat is not None else 10 ** 9, prof["age_s"])
+        rows.append((key, i))
+    rows.sort()
+    out_u, out_f, out_i, counts = [], [], [], {}
+    dropped_cap = 0; tiers: Dict[str, int] = {}
+    for _key, i in rows:
+        entry = usable[i]; scheme = entry["node"]["scheme"]
+        if not entry["node"].get("_kaser"):
+            counts[scheme] = counts.get(scheme, 0) + 1
+            if counts[scheme] > MAX_PUBLISHED_PER_PROTOCOL:
+                dropped_cap += 1; continue
+        tiers[entry["quality_tier"]] = tiers.get(entry["quality_tier"], 0) + 1
+        out_u.append(entry); out_f.append(flags[i]); out_i.append(swap_infos[i])
+    stats = {"quality_tiers": tiers, "quality_dropped_cap": dropped_cap,
+             "quality_criteria": {
+                 "carried_max_age_s": CARRY_MAX_AGE_S,
+                 "carried_min_ok_rate_n_ge_4": QUALITY_MIN_CARRIED_OK_RATE,
+                 "carried_max_latency_ms": QUALITY_MAX_CARRIED_LATENCY_MS,
+                 "elite": "n>=3, ok_rate>=0.8, latency<=2500ms",
+                 "proven": "n>=2, ok_rate>=0.667, latency<=5000ms",
+                 "order": "kaser_zap>zap>kaser>rest; elite>proven>fresh_fast>fresh>carried>weak; Wilson, latency, freshness",
+                 "max_published_per_protocol": MAX_PUBLISHED_PER_PROTOCOL}}
+    return out_u, out_f, out_i, stats
 
 def baseline_direct(timeout: float = 8.0) -> str:
     """c10 baseline: direct 204 proves runner network itself is sane,
@@ -1531,6 +1646,10 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
          "swap_proven": 1 if swap_infos[i].get("swap_proven") else 0,
          "swap_ip": swap_infos[i].get("swap_ip"),
          "kaser": 1 if u["node"].get("_kaser") else 0,
+         "quality_tier": u.get("quality_tier"),
+         "ok_rate": u.get("ok_rate"), "history_tests": u.get("history_n"),
+         "proof_age_s": u.get("proof_age_s"),
+         "carried": 1 if u.get("stage") == "carried" else 0,
          "fingerprint": fingerprint(u["node"]["uri"]),
          "uri": rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])}
         for i, (u, rank) in enumerate(_ranked(usable))]
@@ -1881,27 +2000,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         deadline_ts=swap_deadline_ts,
         concurrency=min(probe_concurrency, 16))
     swap_seconds = round(time.time() - swap_started, 1)
-    # Strongest first (Omar 2026-12-23): ⚡ entries lead the list,
-    # ranked by measured swap-probe latency (the address-changed
-    # data round-trip itself), then unmarked usable by latency.
-    def _ok_rate(u):
-        h = (probe_state.get("kept") or {}).get(node_signature(u["node"]))
-        return (h.get("ok", 0) / max(1, h.get("n", 1))) if h else u.get("ok_rate", 0)
-    order = sorted(range(len(usable)), key=lambda i: (
-        0 if flags[i] else 1, -_ok_rate(usable[i]),
-        (swap_infos[i].get("swap_latency_ms")
-         if flags[i] and swap_infos[i].get("swap_latency_ms") is not None
-         else usable[i]["latency_ms"] or 10 ** 9)))
-    usable = [usable[i] for i in order]
-    flags = [flags[i] for i in order]
-    swap_infos = [swap_infos[i] for i in order]
+    # Purified order (Omar 29 Dec): proven working only; Kaser
+    # ☠️⚡ > ⚡ > Kaser ☠️ > rest, elite/proven history before
+    # one-shot fresh, Wilson stability, latency, freshness.
+    usable, flags, swap_infos, quality_stats = purify_and_rank(
+        usable, flags, swap_infos, state=probe_state)
     proven_usable_sigs = {node_signature(u["node"]) for u in usable}
     usable, flags, swap_infos, variant_added = expand_swap_variants(
         usable, flags, swap_infos)
-    order = sorted(range(len(usable)), key=lambda i: (
-        0 if flags[i] else 1, usable[i]["latency_ms"] or 10 ** 9))
-    usable = [usable[i] for i in order]; flags = [flags[i] for i in order]
-    swap_infos = [swap_infos[i] for i in order]
+    usable, flags, swap_infos, quality_stats = purify_and_rank(
+        usable, flags, swap_infos, state=probe_state)
     try:
         save_probe_state(state_path, probed_sigs,
                          proven_usable_sigs,
@@ -1950,7 +2058,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "zap_rescue_usable": rescue_usable,
             "general_rescue_probed": general_rescue_probed,
             "general_rescue_usable": general_rescue_usable,
-            "variant_added": variant_added,
+            "variant_added": variant_added, **quality_stats,
             "probe_state_cycle": int(probe_state.get("cycle", 0)) + 1,
             "baseline_direct": baseline,
             "source_stats": source_stats(texts, candidates),
