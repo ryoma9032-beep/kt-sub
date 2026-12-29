@@ -750,3 +750,65 @@ class KaserFailSafeTests(unittest.TestCase):
             r=probe.write_outputs(d,[],{"generated_at":"x"},flags=[])
             self.assertTrue(r["preserved_previous_subscription"])
             self.assertEqual(open(os.path.join(d,"subscription.txt")).read().strip(),"LASTGOOD")
+
+class KaserStagesTests(unittest.TestCase):
+    def _nodes(self):
+        uris = [
+            "vless://11111111-1111-1111-1111-111111111111@a.example.com:443?security=tls&type=ws&host=a.example.com&path=%2F#k1",
+            "trojan://secret-pass@b.example.com:443?security=tls&type=tcp&sni=b.example.com#k2",
+            "vless://22222222-2222-2222-2222-222222222222@c.example.com:443?security=reality&type=tcp&sni=www.example.com&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=abcd#k3",
+        ]
+        return probe.collect_candidates([(-1, "\n".join(uris))])
+
+    def test_failure_classification_and_retry_recovery(self):
+        nodes = self._nodes()
+        store = {}
+        # node0 fails cert then recovers on retry; node1 tcp twice;
+        # node2 never probed.
+        probe.record_kaser_attempt(store, nodes[0], {"verdict": "failed", "stage": "cert"})
+        probe.record_kaser_attempt(store, nodes[0], {"verdict": "usable", "stage": "data"})
+        probe.record_kaser_attempt(store, nodes[1], {"verdict": "failed", "stage": "tcp"})
+        probe.record_kaser_attempt(store, nodes[1], {"verdict": "failed", "stage": "tcp"})
+        # Non-kaser attempts are ignored.
+        other = dict(nodes[1]); other["_kaser"] = False
+        probe.record_kaser_attempt(store, other, {"verdict": "failed", "stage": "data"})
+        ks = probe.build_kaser_stages(
+            store, nodes, {probe.node_signature(nodes[0])}, fetched=3)
+        self.assertEqual(ks["fetched"], 3)
+        self.assertEqual(ks["candidates"], 3)
+        self.assertEqual(ks["probed"], 2)
+        self.assertEqual(ks["usable"], 1)
+        self.assertEqual(ks["failed"], 2)
+        self.assertEqual(ks["retry_attempted"], 2)
+        self.assertEqual(ks["retry_recovered"], 1)
+        self.assertEqual(ks["final_stage_counts"], {"tcp": 1, "not_probed": 1})
+        self.assertEqual(ks["attempt_stage_counts"],
+                         {"cert": 1, "data": 1, "tcp": 2})
+        self.assertTrue(ks["nodes"][0]["retry_recovered"])
+        self.assertEqual(ks["nodes"][1]["attempts"], ["tcp", "tcp"])
+        self.assertEqual(ks["nodes"][2]["final_stage"], "not_probed")
+
+    def test_kaser_stages_carry_no_secrets(self):
+        nodes = self._nodes()
+        store = {}
+        for n in nodes:
+            probe.record_kaser_attempt(store, n, {"verdict": "failed", "stage": "data"})
+        blob = json.dumps(probe.build_kaser_stages(store, nodes, set(), fetched=3))
+        for leak in ("secret-pass", "a.example.com", "b.example.com",
+                     "11111111-1111", "vless://", "trojan://"):
+            self.assertNotIn(leak, blob)
+
+    def test_fetch_error_classified(self):
+        ks = probe.build_kaser_stages({}, [], set(), fetched=0,
+                                      fetch_error="URLError")
+        self.assertEqual(ks["fetch_error"], "URLError")
+        self.assertEqual(ks["failed"], 0)
+
+    def test_write_outputs_always_has_kaser_stages(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = probe.write_outputs(d, [], {"generated_at": "x"}, flags=[])
+            self.assertIn("kaser_stages", r)
+            self.assertEqual(r["kaser_stages"]["candidates"], 0)
+            ks = probe.build_kaser_stages({}, [], set(), fetched=14)
+            r2 = probe.write_outputs(d, [], {"kaser_stages": ks}, flags=[])
+            self.assertEqual(r2["kaser_stages"]["fetched"], 14)
