@@ -721,9 +721,41 @@ class SourcesFileTests(unittest.TestCase):
     def test_sources_txt(self):
         path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sources.txt")
         urls = probe.load_sources(path)
-        self.assertEqual(len(urls), 20)
+        self.assertEqual(len(urls), 30)
         self.assertTrue(all(u.startswith("https://") for u in urls))
 
+
+
+class YieldRestoreTests(unittest.TestCase):
+    def _node(self, host, src=0):
+        uri = f"vless://11111111-1111-1111-1111-111111111111@{host}:443?security=tls&type=ws&sni={host}&host={host}&path=%2F"
+        n = probe.parse_uri(uri); n["_src"] = src; return n
+    def test_state_deprioritizes_failed_and_rotation_changes_slice(self):
+        nodes=[self._node(f"h{i}.example.com", i%3) for i in range(60)]
+        state={"usable_sigs":set(),"failed_sigs":{probe.node_signature(n) for n in nodes[:30]}}
+        picked=probe.select_candidates(nodes,10,resolve=lambda h:[],state=state,seed="a")
+        self.assertTrue(all(probe.node_signature(n) not in state["failed_sigs"] for n in picked))
+        a={probe.node_signature(n) for n in probe.select_candidates(nodes,10,resolve=lambda h:[],seed="a")}
+        b={probe.node_signature(n) for n in probe.select_candidates(nodes,10,resolve=lambda h:[],seed="b")}
+        self.assertNotEqual(a,b)
+    def test_source_spread(self):
+        nodes=[self._node(f"a{i}.example.com",0) for i in range(20)]+[self._node(f"b{i}.example.com",1) for i in range(20)]
+        picked=probe._host_spread(nodes,4)
+        self.assertEqual({n["_src"] for n in picked},{0,1})
+    def test_variant_expansion_only_proven_ips(self):
+        n=self._node("front.example.com")
+        usable=[{"node":n,"latency_ms":100}]
+        infos=[{"zap_candidate":True,"swap_proven":True,"swap_ip":"104.20.41.120","swap_latency_ms":90,"swap_ips":[("104.20.41.120",90),("172.66.40.1",95)]}]
+        u,f,i,added=probe.expand_swap_variants(usable,[True],infos)
+        self.assertEqual((len(u),added),(3,2));self.assertTrue(all(f))
+        self.assertIn("104.20.41.120",u[1]["node"]["uri"])
+    def test_probe_state_roundtrip(self):
+        import tempfile,os
+        with tempfile.TemporaryDirectory() as d:
+            path=os.path.join(d,"probe_state.json")
+            probe.save_probe_state(path,{"a","b"},{"a"},3)
+            st=probe.load_probe_state(path)
+            self.assertEqual(st["usable_sigs"],{"a"});self.assertEqual(st["failed_sigs"],{"b"});self.assertEqual(st["cycle"],3)
 
 if __name__ == "__main__":
     unittest.main()
