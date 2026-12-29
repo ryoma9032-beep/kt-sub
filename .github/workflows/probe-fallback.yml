@@ -3,6 +3,7 @@ name: KT Probe Fallback
 on:
   schedule:
     - cron: "*/30 * * * *"
+    - cron: "7,37 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -15,7 +16,7 @@ concurrency:
 jobs:
   probe:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Checkout (full history for staleness check)
         uses: actions/checkout@v4
@@ -34,11 +35,11 @@ jobs:
           NOW=$(date +%s)
           AGE=$((NOW - LAST))
           echo "subscription.txt last commit age: ${AGE}s"
-          if [ "$AGE" -lt 10800 ]; then
-            echo "Primary writer updated subscription.txt ${AGE}s ago (<3h). Skipping."
+          if [ "$AGE" -lt 7200 ]; then
+            echo "Primary writer updated subscription.txt ${AGE}s ago (<2h). Skipping."
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Subscription stale (${AGE}s >= 3h). Fallback probing."
+            echo "Subscription stale (${AGE}s >= 2h). Fallback probing."
             echo "run=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -67,10 +68,10 @@ jobs:
             --sources sources.txt \
             --xray ./xray \
             --out-dir . \
-            --max-candidates 1600 \
-            --concurrency 32 \
+            --max-candidates 2400 \
+            --concurrency 48 \
             --timeout 15 \
-            --deadline 480
+            --deadline 600 --total-budget 780 --swap-budget 180
 
       - name: Commit subscription
         if: steps.guard.outputs.run == 'true'
