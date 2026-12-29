@@ -757,6 +757,43 @@ class YieldRestoreTests(unittest.TestCase):
             st=probe.load_probe_state(path)
             self.assertEqual(st["usable_sigs"],{"a"});self.assertEqual(st["failed_sigs"],{"b"});self.assertEqual(st["cycle"],3)
 
+class C10MemoryTests(unittest.TestCase):
+    def _n(self,host="a.example.com",kaser=False):
+        n=probe.parse_uri("vless://11111111-1111-1111-1111-111111111111@%s:443?security=tls&type=ws&host=%s&path=%%2F#x"%(host,host))
+        n["_kaser"]=kaser; return n
+    def test_kept_accumulates_and_carries(self):
+        st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
+        probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":120})],now=1000)
+        self.assertEqual(len(st["kept"]),1)
+        carried=probe.carried_kept_entries(st,set(),now=2000)
+        self.assertEqual(len(carried),1); self.assertEqual(carried[0]["ok_rate"],1.0)
+        self.assertEqual(probe.carried_kept_entries(st,set(),now=1000+21601),[])
+    def test_drop_after_two_fails_bans(self):
+        st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
+        probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":1})],now=1000)
+        probe.update_probe_state(st,[(n,{"verdict":"failed","stage":"data"})],now=2000)
+        self.assertEqual(len(st["kept"]),1)
+        probe.update_probe_state(st,[(n,{"verdict":"failed","stage":"data"})],now=3000)
+        self.assertEqual(len(st["kept"]),0); self.assertEqual(len(st["banned"]),1)
+        self.assertEqual(probe._state_rank(n,st),4)
+        self.assertEqual(probe.select_candidates([n],10,state=st),[])
+    def test_fresh_fail_tried_ttl_and_kaser_exempt(self):
+        st=probe.load_probe_state("/nonexistent/x.json"); n=self._n(); k=self._n("k.example.com",True)
+        probe.update_probe_state(st,[(n,{"verdict":"failed","stage":"tcp"}),(k,{"verdict":"failed","stage":"tcp"})],now=1000)
+        self.assertEqual(len(st["tried"]),1)
+    def test_state_v2_roundtrip(self):
+        import tempfile,os
+        st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
+        probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":50})],now=1000)
+        with tempfile.TemporaryDirectory() as d:
+            p=os.path.join(d,"s.json"); probe.save_probe_state(p,set(),set(),5,state=st)
+            st2=probe.load_probe_state(p)
+            self.assertEqual(len(st2["kept"]),1); self.assertEqual(st2["tests"],1)
+    def test_source_stats(self):
+        uri="vless://11111111-1111-1111-1111-111111111111@a.example.com:443?security=tls#x"
+        stats=probe.source_stats([(0,uri),(1,uri)],[])
+        self.assertEqual(stats[0]["unique_new"],1); self.assertEqual(stats[1]["unique_new"],0)
+
 if __name__ == "__main__":
     unittest.main()
 
