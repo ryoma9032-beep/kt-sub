@@ -1095,6 +1095,80 @@ def probe_node(node: dict, xray_bin: str, timeout: float,
     return first
 
 
+# --------------------------------------------------------------------------- kaser stages
+
+
+def record_kaser_attempt(store: dict, node: dict, res: dict) -> None:
+    """Record one Kaser probe attempt for failure classification.
+
+    Only verdict/stage are kept. No URI, host, port or credential ever
+    enters the store, so results.json can explain every missing
+    \u2620\ufe0f server without publishing Kaser connection details."""
+    if not node.get("_kaser"):
+        return
+    store.setdefault(node_signature(node), []).append(
+        {"verdict": res.get("verdict", "failed"),
+         "stage": res.get("stage", "probe_error")})
+
+
+def build_kaser_stages(store: dict, kaser_nodes: List[dict],
+                       usable_sigs, fetched: int = 0,
+                       fetch_error: Optional[str] = None) -> dict:
+    """Per-Kaser-node failure classification for results.json.
+
+    final_stage is the last attempt's stage (\u201cdata\u201d only when the
+    node actually returned 204); attempt_stage_counts keeps every
+    attempt so a transient first failure recovered by the retry pass
+    stays visible instead of being silently overwritten."""
+    usable_sigs = set(usable_sigs or ())
+    nodes = []
+    final_counts: Dict[str, int] = {}
+    attempt_counts: Dict[str, int] = {}
+    retry_attempted = 0
+    retry_recovered = 0
+    for node in kaser_nodes:
+        sig = node_signature(node)
+        attempts = list(store.get(sig, []))
+        usable = sig in usable_sigs
+        if len(attempts) > 1:
+            retry_attempted += 1
+            if usable and attempts[0].get("verdict") != "usable":
+                retry_recovered += 1
+        final_stage = attempts[-1]["stage"] if attempts else "not_probed"
+        if not usable:
+            final_counts[final_stage] = final_counts.get(final_stage, 0) + 1
+        for a in attempts:
+            attempt_counts[a["stage"]] = attempt_counts.get(a["stage"], 0) + 1
+        nodes.append({
+            "fingerprint": fingerprint(node["uri"]),
+            "scheme": node.get("scheme"),
+            "transport": node_net(node),
+            "security": node_security(node),
+            "attempts": [a["stage"] for a in attempts],
+            "verdicts": [a["verdict"] for a in attempts],
+            "final_stage": final_stage,
+            "usable": usable,
+            "retry_recovered": bool(
+                usable and len(attempts) > 1
+                and attempts[0].get("verdict") != "usable"),
+        })
+    probed = sum(1 for n in nodes if n["attempts"]
+                 and n["verdicts"] != ["skipped"])
+    return {
+        "fetched": fetched,
+        "candidates": len(kaser_nodes),
+        "fetch_error": fetch_error,
+        "probed": probed,
+        "usable": sum(1 for n in nodes if n["usable"]),
+        "failed": sum(1 for n in nodes if not n["usable"]),
+        "retry_attempted": retry_attempted,
+        "retry_recovered": retry_recovered,
+        "final_stage_counts": final_counts,
+        "attempt_stage_counts": attempt_counts,
+        "nodes": nodes,
+    }
+
+
 # --------------------------------------------------------------------------- output
 
 
@@ -1188,6 +1262,8 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
     for u in usable:
         by_scheme[u["node"]["scheme"]] = by_scheme.get(u["node"]["scheme"], 0) + 1
     results["usable_by_scheme"] = by_scheme
+    if "kaser_stages" not in results:
+        results["kaser_stages"] = build_kaser_stages({}, [], set())
     results["kaser_count"] = sum(1 for u in usable if u["node"].get("_kaser"))
     results["kaser_zap_count"] = sum(1 for i, u in enumerate(usable) if u["node"].get("_kaser") and flags[i])
     results["preserved_previous_subscription"] = preserved
@@ -1387,18 +1463,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     texts.sort(key=lambda t: t[0])
     print("sources fetched: %d/%d" % (len(texts), len(urls)))
     kaser_fetched = 0
+    kaser_fetch_error = None
     try:
         kaser_text = fetch_kaser()
         kaser_fetched = len(extract_uris(kaser_text))
         texts.insert(0, (-1, kaser_text))
         print("kaser fetched: %d configs" % kaser_fetched)
     except Exception as exc:
-        print("kaser fetch failed: %s" % type(exc).__name__)
+        kaser_fetch_error = type(exc).__name__
+        print("kaser fetch failed: %s" % kaser_fetch_error)
     if not texts:
         meta = {"generated_at": generated_at, "version": VERSION,
                 "sources_total": len(urls), "sources_fetched": 0,
                 "fetch_errors": fetch_errors, "candidates_total": 0,
-                "candidates_probed": 0}
+                "candidates_probed": 0,
+                "kaser_fetched": kaser_fetched,
+                "kaser_fetch_error": kaser_fetch_error,
+                "kaser_stages": build_kaser_stages(
+                    {}, [], set(), fetched=kaser_fetched,
+                    fetch_error=kaser_fetch_error)}
         write_outputs(args.out_dir, [], meta)
         print("all source fetches failed", file=sys.stderr)
         return 1
@@ -1438,6 +1521,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     usable: List[dict] = []
     probed = 0
     stages: Dict[str, int] = {}
+    kaser_attempts: dict = {}
     probed_sigs = set()
 
     def probe_batch(batch: List[dict]) -> int:
@@ -1456,6 +1540,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = {"verdict": "failed", "stage": "probe_error",
                            "latency_ms": None, "setup_ms": None}
                 stages[res.get("stage", "?")] = stages.get(res.get("stage", "?"), 0) + 1
+                record_kaser_attempt(kaser_attempts, node, res)
                 if res["verdict"] != "skipped":
                     probed += 1
                 if res["verdict"] == "usable":
@@ -1465,15 +1550,20 @@ def main(argv: Optional[List[str]] = None) -> int:
                     got += 1
         return got
 
-    probe_batch(selected)
-    # Kaser completeness: Omar's own servers get one retry pass so a
-    # transient probe failure never silently drops a ☠️ server.
-    kaser_ok = {node_signature(u["node"]) for u in usable if u["node"].get("_kaser")}
-    kaser_retry = [n for n in selected if n.get("_kaser")
-                   and node_signature(n) not in kaser_ok]
-    if kaser_retry and time.time() < deadline_ts:
-        print("kaser retry: %d nodes" % len(kaser_retry))
-        probe_batch(kaser_retry)
+    # Kaser first, retry immediately: Omar's own servers must never
+    # lose their retry pass because the general batch consumed the
+    # whole probe deadline first (the silent-drop defect class).
+    kaser_selected = [n for n in selected if n.get("_kaser")]
+    if kaser_selected:
+        probe_batch(kaser_selected)
+        kaser_ok = {node_signature(u["node"]) for u in usable
+                    if u["node"].get("_kaser")}
+        kaser_retry = [n for n in kaser_selected
+                       if node_signature(n) not in kaser_ok]
+        if kaser_retry and time.time() < deadline_ts:
+            print("kaser retry: %d nodes" % len(kaser_retry))
+            probe_batch(kaser_retry)
+    probe_batch([n for n in selected if not n.get("_kaser")])
     # Zap rescue: a single pass can leave ZERO usable tls+CDN nodes
     # (stale public lists) and ⚡ starves no matter how correct the
     # swap criterion is. While usable tls+CDN stays under the floor
@@ -1544,6 +1634,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             "sources_total": len(urls), "sources_fetched": len(texts),
             "fetch_errors": fetch_errors,
             "kaser_fetched": kaser_fetched,
+            "kaser_fetch_error": kaser_fetch_error,
+            "kaser_stages": build_kaser_stages(
+                kaser_attempts,
+                [n for n in candidates if n.get("_kaser")],
+                {node_signature(u["node"]) for u in usable
+                 if u["node"].get("_kaser")},
+                fetched=kaser_fetched, fetch_error=kaser_fetch_error),
             "candidates_total": len(candidates),
             "candidates_selected": len(selected),
             "selected_by_security": selected_by_security,
