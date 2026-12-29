@@ -816,11 +816,20 @@ def _zap_fronted_count(zap_nodes: List[dict], ordered: List[dict],
     return count
 
 
+TRIED_TTL_S = 172800       # c10: do not re-test a failed fresh node for 48h
+RETEST_AFTER_S = 3600      # c10: kept nodes re-tested hourly (cycle is ~2h)
+DROP_AFTER_FAILS = 2       # c10: consecutive failures before drop+ban
+MAX_KEPT_PER_PROTOCOL = 300
+CARRY_MAX_AGE_S = 21600    # carried kept node must have proved data <6h ago
+
 def _state_rank(node: dict, state: Optional[dict]) -> int:
     if not state:
         return 1
     sig = node_signature(node)
-    if sig in state.get("usable_sigs", ()): return 0
+    if sig in state.get("banned", {}): return 4
+    if sig in state.get("kept", {}) or sig in state.get("usable_sigs", ()): return 0
+    tried = state.get("tried", {})
+    if sig in tried and time.time() - tried[sig] < TRIED_TTL_S: return 3
     if sig in state.get("failed_sigs", ()): return 2
     return 1
 
@@ -828,23 +837,142 @@ def _rotation_key(node: dict, seed: str) -> str:
     return hashlib.sha256((seed + "|" + node_signature(node)).encode()).hexdigest()
 
 def load_probe_state(path: str) -> dict:
+    """Persistent c10-style memory across Actions cycles (probe_state.json
+    committed by the workflow): kept nodes with ok/n/cf/latency history,
+    tried-failed timestamps (48h TTL), banned-after-2-fails, dead meta.
+    v1 sig-only files migrate transparently."""
+    base = {"usable_sigs": set(), "failed_sigs": set(), "cycle": 0,
+            "kept": {}, "tried": {}, "banned": {}, "dead": {},
+            "tests": 0, "ok_tests": 0}
     try:
         d = json.load(open(path, encoding="utf-8"))
-        return {"usable_sigs": set(d.get("usable_sigs", [])),
-                "failed_sigs": set(d.get("failed_sigs", [])),
-                "cycle": d.get("cycle", 0)}
     except Exception:
-        return {"usable_sigs": set(), "failed_sigs": set(), "cycle": 0}
+        return base
+    base["cycle"] = d.get("cycle", 0)
+    base["usable_sigs"] = set(d.get("usable_sigs", []))
+    base["failed_sigs"] = set(d.get("failed_sigs", []))
+    for k in ("kept", "tried", "banned", "dead"):
+        if isinstance(d.get(k), dict): base[k] = d[k]
+    base["tests"] = d.get("tests", 0); base["ok_tests"] = d.get("ok_tests", 0)
+    return base
 
-def save_probe_state(path: str, probed_sigs, usable_sigs, cycle: int) -> None:
+def save_probe_state(path: str, probed_sigs, usable_sigs, cycle: int,
+                     state: Optional[dict] = None) -> None:
+    now = int(time.time())
+    st = state or {}
+    tried = {k: v for k, v in (st.get("tried") or {}).items()
+             if now - v < TRIED_TTL_S}
     failed = sorted(set(probed_sigs) - set(usable_sigs))[-20000:]
-    data = {"cycle": cycle, "updated_at": datetime.now(timezone.utc).isoformat(),
+    data = {"v": 2, "cycle": cycle,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
             "usable_sigs": sorted(set(usable_sigs))[-5000:],
-            "failed_sigs": failed}
+            "failed_sigs": failed,
+            "kept": st.get("kept") or {},
+            "tried": dict(sorted(tried.items(), key=lambda kv: kv[1])[-30000:]),
+            "banned": dict(sorted((st.get("banned") or {}).items(),
+                                  key=lambda kv: kv[1])[-30000:]),
+            "dead": dict(sorted((st.get("dead") or {}).items(),
+                                key=lambda kv: kv[1].get("t", 0))[-1000:]),
+            "tests": st.get("tests", 0), "ok_tests": st.get("ok_tests", 0)}
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
     os.replace(tmp, path)
+
+def update_probe_state(state: dict, outcomes, now: Optional[int] = None) -> dict:
+    """c10 worker bookkeeping. outcomes: [(node, res)]. Usable -> kept
+    history; kept failing DROP_AFTER_FAILS consecutively -> dead+banned
+    (never re-enters); fresh failure -> tried (48h no retest). Kaser is
+    exempt from ban/tried: Omar's own source is always re-probed."""
+    now = now or int(time.time())
+    kept, tried = state.setdefault("kept", {}), state.setdefault("tried", {})
+    banned, dead = state.setdefault("banned", {}), state.setdefault("dead", {})
+    stats = {"new_ok": 0, "dropped": 0, "carried_kept": len(kept)}
+    seen = set()
+    for node, res in outcomes:
+        sig = node_signature(node)
+        if sig in seen: continue
+        seen.add(sig)
+        if res.get("verdict") == "skipped": continue
+        state["tests"] = state.get("tests", 0) + 1
+        ok = res.get("verdict") == "usable"
+        if ok: state["ok_tests"] = state.get("ok_tests", 0) + 1
+        h = kept.get(sig)
+        if ok:
+            if h is None:
+                h = kept[sig] = {"uri": node["uri"], "scheme": node["scheme"],
+                                 "first": now, "n": 0, "ok": 0, "cf": 0,
+                                 "kaser": 1 if node.get("_kaser") else 0}
+                stats["new_ok"] += 1
+            h.update(uri=node["uri"], last=now, lastok=now, cf=0,
+                     lat=res.get("latency_ms"),
+                     kaser=1 if node.get("_kaser") else h.get("kaser", 0))
+            h["n"] += 1; h["ok"] += 1
+            tried.pop(sig, None); banned.pop(sig, None)
+        elif h is not None:
+            h["last"] = now; h["n"] += 1; h["cf"] = h.get("cf", 0) + 1
+            if h["cf"] >= DROP_AFTER_FAILS and not node.get("_kaser"):
+                dead[sig] = {"t": now, "ok": h["ok"], "n": h["n"],
+                             "why": res.get("stage", "?")}
+                banned[sig] = now; del kept[sig]; stats["dropped"] += 1
+        elif not node.get("_kaser"):
+            tried[sig] = now
+    stats["kept_total"] = len(kept); stats["banned_total"] = len(banned)
+    stats["tried_total"] = len(tried)
+    return stats
+
+def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None):
+    """Accumulation (c10 kept 1354): kept nodes not probed this cycle
+    whose last data proof is <6h old and cf==0 stay published. They
+    still must pass prove_zap this cycle to earn ⚡. Per-protocol cap
+    300, ok-rate then latency (c10 ranking)."""
+    now = now or int(time.time())
+    out = []
+    for sig, h in (state.get("kept") or {}).items():
+        if sig in probed_sigs or h.get("cf", 0): continue
+        if now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
+        node = parse_uri(h.get("uri", ""))
+        if node is None: continue
+        node["_kaser"] = bool(h.get("kaser"))
+        node["_carried"] = True
+        out.append({"node": node, "verdict": "usable",
+                    "latency_ms": h.get("lat") or 9999, "setup_ms": None,
+                    "stage": "carried",
+                    "ok_rate": h.get("ok", 0) / max(1, h.get("n", 1))})
+    out.sort(key=lambda u: (-u["ok_rate"], u["latency_ms"]))
+    capped, counts = [], {}
+    for u in out:
+        p = u["node"]["scheme"]; counts[p] = counts.get(p, 0) + 1
+        if counts[p] <= MAX_KEPT_PER_PROTOCOL: capped.append(u)
+    return capped
+
+def baseline_direct(timeout: float = 8.0) -> str:
+    """c10 baseline: direct 204 proves runner network itself is sane,
+    separating host failure from node failure."""
+    try:
+        s = socket.create_connection(("www.gstatic.com", 443), timeout=timeout)
+        s.settimeout(timeout)
+        c = ssl.create_default_context().wrap_socket(
+            s, server_hostname="www.gstatic.com")
+        c.sendall(b"GET /generate_204 HTTP/1.1\r\nHost: www.gstatic.com"
+                  b"\r\nConnection: close\r\n\r\n")
+        line = c.recv(64).split(b"\r\n")[0]; c.close()
+        return "ok" if b" 204" in line else "http"
+    except Exception as exc:
+        return type(exc).__name__
+
+def source_stats(texts, candidates) -> list:
+    """c10 per-source [links, unique-new] accounting (index only)."""
+    seen, out = set(), []
+    for idx, text in texts:
+        links = extract_uris(text); new = 0
+        for uri in links:
+            node = parse_uri(uri)
+            if node is None: continue
+            sig = node_signature(node)
+            if sig not in seen: seen.add(sig); new += 1
+        out.append({"source": idx, "links": len(links), "unique_new": new})
+    return out
 
 def select_candidates(nodes: List[dict], cap: int, resolve=None,
                       state: Optional[dict] = None,
@@ -854,6 +982,9 @@ def select_candidates(nodes: List[dict], cap: int, resolve=None,
     CF-fronted nodes first. Unused quota flows bucket-aware
     (_FILL_ORDER: zap first, reality last)."""
     seed = seed or str(int(time.time() // 21600))
+    if state and state.get("banned"):
+        nodes = [n for n in nodes
+                 if node_signature(n) not in state["banned"] or n.get("_kaser")]
     ordered = sorted(nodes, key=lambda n: (
         _state_rank(n, state), probe_priority(n, n.get("_src", 0))[:3],
         _rotation_key(n, seed)))
@@ -1642,6 +1773,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     # inside the same deadline (workflow passes 32).
     probe_concurrency = max(args.concurrency, 48)
     usable: List[dict] = []
+    outcomes = []
+    baseline = baseline_direct()
+    print("baseline_direct:", baseline)
     probed = 0
     stages: Dict[str, int] = {}
     kaser_attempts: dict = {}
@@ -1663,6 +1797,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                     res = {"verdict": "failed", "stage": "probe_error",
                            "latency_ms": None, "setup_ms": None}
                 stages[res.get("stage", "?")] = stages.get(res.get("stage", "?"), 0) + 1
+                outcomes.append((node, res))
                 record_kaser_attempt(kaser_attempts, node, res)
                 if res["verdict"] != "skipped":
                     probed += 1
@@ -1721,6 +1856,15 @@ def main(argv: Optional[List[str]] = None) -> int:
         general_rescue_probed += len(batch)
         gained = probe_batch(batch); general_rescue_usable += gained
         if gained <= max(1, len(batch) // 400): break
+    state_stats = update_probe_state(probe_state, outcomes)
+    carried = carried_kept_entries(probe_state, probed_sigs)
+    have = {node_signature(u["node"]) for u in usable}
+    carried = [u for u in carried if node_signature(u["node"]) not in have]
+    usable.extend(carried)
+    print("state: kept=%d banned=%d tried=%d carried=%d new_ok=%d dropped=%d"
+          % (state_stats["kept_total"], state_stats["banned_total"],
+             state_stats["tried_total"], len(carried),
+             state_stats["new_ok"], state_stats["dropped"]))
     usable.sort(key=lambda u: (u["latency_ms"] is None, u["latency_ms"] or 0))
     print("probed: %d, usable: %d, stages: %s" % (probed, len(usable), stages))
 
@@ -1740,8 +1884,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Strongest first (Omar 2026-12-23): ⚡ entries lead the list,
     # ranked by measured swap-probe latency (the address-changed
     # data round-trip itself), then unmarked usable by latency.
+    def _ok_rate(u):
+        h = (probe_state.get("kept") or {}).get(node_signature(u["node"]))
+        return (h.get("ok", 0) / max(1, h.get("n", 1))) if h else u.get("ok_rate", 0)
     order = sorted(range(len(usable)), key=lambda i: (
-        0 if flags[i] else 1,
+        0 if flags[i] else 1, -_ok_rate(usable[i]),
         (swap_infos[i].get("swap_latency_ms")
          if flags[i] and swap_infos[i].get("swap_latency_ms") is not None
          else usable[i]["latency_ms"] or 10 ** 9)))
@@ -1758,7 +1905,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         save_probe_state(state_path, probed_sigs,
                          proven_usable_sigs,
-                         int(probe_state.get("cycle", 0)) + 1)
+                         int(probe_state.get("cycle", 0)) + 1,
+                         state=probe_state)
     except Exception as exc:
         print("probe state save failed: %s" % type(exc).__name__)
     print("zap: candidates=%d (groups %d), swap-proven=%d (groups %d), "
@@ -1804,6 +1952,16 @@ def main(argv: Optional[List[str]] = None) -> int:
             "general_rescue_usable": general_rescue_usable,
             "variant_added": variant_added,
             "probe_state_cycle": int(probe_state.get("cycle", 0)) + 1,
+            "baseline_direct": baseline,
+            "source_stats": source_stats(texts, candidates),
+            "state_kept": state_stats["kept_total"],
+            "state_banned": state_stats["banned_total"],
+            "state_tried": state_stats["tried_total"],
+            "state_carried": len(carried),
+            "state_new_ok": state_stats["new_ok"],
+            "state_dropped": state_stats["dropped"],
+            "state_tests_total": probe_state.get("tests", 0),
+            "state_ok_tests_total": probe_state.get("ok_tests", 0),
             "rotation_seed": cycle_seed,
             "candidates_probed": probed,
             "stages": stages,
