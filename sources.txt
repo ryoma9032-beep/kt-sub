@@ -18,3 +18,13 @@ https://raw.githubusercontent.com/sakha1370/OpenRay/main/output/all_valid_proxie
 https://raw.githubusercontent.com/yitong2333/proxy-minging/main/v2ray.txt
 https://raw.githubusercontent.com/ermaozi/get_subscribe/main/subscribe/v2ray.txt
 https://raw.githubusercontent.com/ts-sf/fly/main/v2
+https://raw.githubusercontent.com/BIN-Network/Free-VPN-Configs/HEAD/catalog/all.txt
+https://raw.githubusercontent.com/pashadolf/Eternal-Sub/HEAD/Github-Gemini-plain.txt
+https://raw.githubusercontent.com/mehrdadmb2/V2ray_Sub/HEAD/External-raw.txt
+https://raw.githubusercontent.com/svinakraft-maker/FlareFeed/HEAD/public/podpiska.txt
+https://raw.githubusercontent.com/Barabama/FreeNodes/HEAD/nodes/nodev2ray.txt
+https://raw.githubusercontent.com/mohammadaz2/v2rayConfigsForYou/HEAD/configs.txt
+https://raw.githubusercontent.com/rekt0ro/ProxyRift/HEAD/subscriptions/all-base64.txt
+https://raw.githubusercontent.com/Brown8600/free-vpn-sub-bilingual/HEAD/configs/all.full.txt
+https://raw.githubusercontent.com/MaxFreudDrethe/VCC/HEAD/configs/all.txt
+https://raw.githubusercontent.com/barry-far/V2ray-Config/main/All_Configs_Sub.txt
