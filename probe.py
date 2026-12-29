@@ -692,9 +692,9 @@ _FILL_ORDER = ("zap_class", "vmess", "rest", "reality")
 _ZAP_FRONT_CHECK_LIMIT = 4000
 # Zap rescue: if a probe pass leaves fewer usable tls+CDN nodes than
 # this, probe another slice of the zap pool (see main()).
-ZAP_MIN_USABLE = 40
+ZAP_MIN_USABLE = 60
 ZAP_RESCUE_CAP = 1200
-ZAP_RESCUE_ROUNDS = 2
+ZAP_RESCUE_ROUNDS = 3
 
 
 def _zap_ordered(zap_nodes: List[dict], resolve=None) -> List[dict]:
@@ -1466,6 +1466,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         return got
 
     probe_batch(selected)
+    # Kaser completeness: Omar's own servers get one retry pass so a
+    # transient probe failure never silently drops a ☠️ server.
+    kaser_ok = {node_signature(u["node"]) for u in usable if u["node"].get("_kaser")}
+    kaser_retry = [n for n in selected if n.get("_kaser")
+                   and node_signature(n) not in kaser_ok]
+    if kaser_retry and time.time() < deadline_ts:
+        print("kaser retry: %d nodes" % len(kaser_retry))
+        probe_batch(kaser_retry)
     # Zap rescue: a single pass can leave ZERO usable tls+CDN nodes
     # (stale public lists) and ⚡ starves no matter how correct the
     # swap criterion is. While usable tls+CDN stays under the floor
