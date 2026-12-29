@@ -768,6 +768,26 @@ class C10MemoryTests(unittest.TestCase):
         carried=probe.carried_kept_entries(st,set(),now=2000)
         self.assertEqual(len(carried),1); self.assertEqual(carried[0]["ok_rate"],1.0)
         self.assertEqual(probe.carried_kept_entries(st,set(),now=1000+21601),[])
+    def test_kaser_failsafe_carries_probed_failed_within_freshness(self):
+        # 30 Dec defect: Kaser probed+failed all cycle -> carried skip
+        # zeroed kaser despite proof 2.7h old. Fail-safe must carry.
+        st=probe.load_probe_state("/nonexistent/x.json"); k=self._n("k.example.com",True)
+        probe.update_probe_state(st,[(k,{"verdict":"usable","latency_ms":900})],now=1000)
+        probe.update_probe_state(st,[(k,{"verdict":"failed","stage":"data"})],now=1000+9700)
+        sig=probe.node_signature(k)
+        self.assertEqual(probe.carried_kept_entries(st,{sig},now=1000+9700),[])
+        carried=probe.carried_kept_entries(st,{sig},now=1000+9700,kaser_failsafe=True)
+        self.assertEqual(len(carried),1)
+        self.assertTrue(carried[0]["kaser_failsafe"]); self.assertTrue(carried[0]["node"]["_kaser"])
+        # Freshness bound: proof older than CARRY_MAX_AGE_S drops loudly.
+        self.assertEqual(probe.carried_kept_entries(
+            st,{sig},now=1000+probe.CARRY_MAX_AGE_S+1,kaser_failsafe=True),[])
+    def test_kaser_failsafe_never_carries_non_kaser_probed(self):
+        st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
+        probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":100})],now=1000)
+        sig=probe.node_signature(n)
+        self.assertEqual(probe.carried_kept_entries(
+            st,{sig},now=2000,kaser_failsafe=True),[])
     def test_drop_after_two_fails_bans(self):
         st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
         probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":1})],now=1000)

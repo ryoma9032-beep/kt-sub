@@ -933,17 +933,29 @@ def update_probe_state(state: dict, outcomes, now: Optional[int] = None) -> dict
     stats["tried_total"] = len(tried)
     return stats
 
-def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None):
+def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
+                         kaser_failsafe: bool = False):
     """Accumulation (c10 kept 1354): kept nodes not probed this cycle
     whose last data proof is <6h old and cf==0 stay published. They
     still must pass prove_zap this cycle to earn ⚡. Per-protocol cap
-    300, ok-rate then latency (c10 ranking)."""
+    300, ok-rate then latency (c10 ranking).
+
+    Kaser fail-safe (Omar: kt must not fall, last working Kaser list
+    preserved, 30 Dec): Kaser is probed first every cycle, so the
+    probed-skip above silently zeroed ☠️ whenever every Kaser node
+    failed one cycle despite a data proof hours old (01:01 publish:
+    389/⚡95 but ☠️7->0). When the cycle yields zero usable Kaser,
+    kaser_failsafe carries the last data-proven Kaser entries even
+    though they were probed and failed this cycle, bounded by the
+    same freshness limit: last proof < CARRY_MAX_AGE_S (6h). Older
+    than that they drop and the zero is loud (warning + results
+    fields + guard alert), never silent, never stale-forever."""
     now = now or int(time.time())
     out = []
     for sig, h in (state.get("kept") or {}).items():
-        if sig in probed_sigs: continue
-        if now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
         kaser = bool(h.get("kaser"))
+        if sig in probed_sigs and not (kaser_failsafe and kaser): continue
+        if now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
         n_hist = int(h.get("n", 0) or 0); ok_hist = int(h.get("ok", 0) or 0)
         rate = ok_hist / max(1, n_hist)
         lat = h.get("lat")
@@ -959,9 +971,12 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None):
         if node is None: continue
         node["_kaser"] = kaser
         node["_carried"] = True
+        failsafe = bool(kaser_failsafe and kaser and sig in probed_sigs)
+        node["_kaser_failsafe"] = failsafe
         out.append({"node": node, "verdict": "usable",
                     "latency_ms": lat or 9999, "setup_ms": None,
-                    "stage": "carried", "ok_rate": rate,
+                    "stage": "carried", "kaser_failsafe": failsafe,
+                    "ok_rate": rate,
                     "history_n": n_hist, "history_ok": ok_hist,
                     "lastok": h.get("lastok", 0)})
     out.sort(key=lambda u: (-u["ok_rate"], u["latency_ms"]))
@@ -1976,7 +1991,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         gained = probe_batch(batch); general_rescue_usable += gained
         if gained <= max(1, len(batch) // 400): break
     state_stats = update_probe_state(probe_state, outcomes)
-    carried = carried_kept_entries(probe_state, probed_sigs)
+    # Kaser fail-safe: zero usable Kaser this cycle must not publish
+    # ☠️=0 while a <6h data-proven Kaser set exists (30 Dec defect).
+    kaser_failsafe = not any(u["node"].get("_kaser") for u in usable)
+    carried = carried_kept_entries(probe_state, probed_sigs,
+                                   kaser_failsafe=kaser_failsafe)
+    kaser_failsafe_carried = sum(1 for u in carried
+                                 if u.get("kaser_failsafe"))
+    if kaser_failsafe:
+        print("::warning::kaser usable=0 this cycle; fail-safe carried "
+              "%d last-proven Kaser (freshness bound %ds)"
+              % (kaser_failsafe_carried, CARRY_MAX_AGE_S))
     have = {node_signature(u["node"]) for u in usable}
     carried = [u for u in carried if node_signature(u["node"]) not in have]
     usable.extend(carried)
@@ -2066,6 +2091,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "state_banned": state_stats["banned_total"],
             "state_tried": state_stats["tried_total"],
             "state_carried": len(carried),
+            "kaser_failsafe_active": bool(kaser_failsafe),
+            "kaser_failsafe_carried": kaser_failsafe_carried,
+            "kaser_failsafe_max_age_s": CARRY_MAX_AGE_S,
             "state_new_ok": state_stats["new_ok"],
             "state_dropped": state_stats["dropped"],
             "state_tests_total": probe_state.get("tests", 0),
