@@ -52,7 +52,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 ACTIVE_SCHEMES = ("vless", "vmess", "trojan")
 TEST_HOST = "cp.cloudflare.com"
 TEST_PORT = 80
@@ -330,7 +330,7 @@ def swap_probe_group(rep: dict, xray_bin: str, timeout: float,
     ips = [ip for ip in SWAP_IPS
            if ip != rep.get("host", "").strip("[]")][:MAX_SWAP_ATTEMPTS]
     if not ips or time.time() > deadline_ts:
-        return False, None, None
+        return False, None, None, []
 
     def attempt(ip):
         cand = swapped_node(rep, ip)
@@ -338,17 +338,15 @@ def swap_probe_group(rep: dict, xray_bin: str, timeout: float,
             return ip, probe_fn(cand, ip)
         return ip, probe_node(cand, xray_bin, timeout, deadline_ts)
 
-    best = None
+    proven_ips = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(ips)) as pool:
         for ip, res in pool.map(attempt, ips):
             if res.get("verdict") == "usable":
-                lat = res.get("latency_ms")
-                if best is None or (lat is not None and
-                                    (best[1] is None or lat < best[1])):
-                    best = (ip, lat)
-    if best is not None:
-        return True, best[0], best[1]
-    return False, None, None
+                proven_ips.append((ip, res.get("latency_ms")))
+    if proven_ips:
+        proven_ips.sort(key=lambda x: (x[1] is None, x[1] or 0))
+        return True, proven_ips[0][0], proven_ips[0][1], proven_ips
+    return False, None, None, []
 
 
 def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
@@ -385,10 +383,10 @@ def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
         rep_i = next((i for i in idxs if candidates[i]), idxs[0])
         if not can_probe or time.time() > deadline_ts:
             return g, False, None, True
-        proven, ip, lat = swap_probe_group(
+        proven, ip, lat, proven_ips = swap_probe_group(
             usable[rep_i]["node"], xray_bin or "", timeout, deadline_ts,
             probe_fn=probe_fn)
-        return g, proven, (ip, lat), False
+        return g, proven, (ip, lat, proven_ips), False
 
     proven_groups: Dict[Tuple, Tuple] = {}
     skipped = 0
@@ -416,13 +414,14 @@ def prove_zap(usable: List[dict], xray_bin: Optional[str] = None,
     for i, u in enumerate(usable):
         g = swap_identity(u["node"])
         proven = g in proven_groups
-        swap_ip, swap_lat = proven_groups.get(g, (None, None))
+        swap_ip, swap_lat, swap_ips = proven_groups.get(g, (None, None, []))
         flags.append(proven)
         infos.append({"zap_candidate": bool(candidates[i]),
                       "cf_fronted": bool(cf_fronted[i]),
                       "swap_proven": proven,
                       "swap_ip": swap_ip,
-                      "swap_latency_ms": swap_lat})
+                      "swap_latency_ms": swap_lat,
+                      "swap_ips": swap_ips})
     tls_cdn_usable = sum(1 for c in candidates if c)
     if proven_groups:
         zero_reason = None
@@ -634,14 +633,30 @@ def _host_spread(ordered: List[dict], cap: int) -> List[dict]:
     fill the batch, so one dead CDN front cannot eat the cycle budget."""
     if cap <= 0:
         return []
-    by_host: Dict[str, List[dict]] = {}
-    host_order: List[str] = []
+    by_host: Dict[Tuple, List[dict]] = {}
+    host_order: List[Tuple] = []
     for n in ordered:
-        h = n.get("host", "")
+        h = (n.get("_src", 0), n.get("host", ""))
         if h not in by_host:
             by_host[h] = []
             host_order.append(h)
         by_host[h].append(n)
+    # Interleave sources: one giant aggregator must not own the head.
+    src_order = []
+    for src, _h in host_order:
+        if src not in src_order:
+            src_order.append(src)
+    grouped = {src: [h for h in host_order if h[0] == src] for src in src_order}
+    host_order = []
+    depth_src = 0
+    while len(host_order) < sum(len(v) for v in grouped.values()):
+        progressed = False
+        for src in src_order:
+            if depth_src < len(grouped[src]):
+                host_order.append(grouped[src][depth_src]); progressed = True
+        if not progressed:
+            break
+        depth_src += 1
     picked: List[dict] = []
     depth = 0
     while len(picked) < cap:
@@ -801,12 +816,47 @@ def _zap_fronted_count(zap_nodes: List[dict], ordered: List[dict],
     return count
 
 
-def select_candidates(nodes: List[dict], cap: int, resolve=None) -> List[dict]:
+def _state_rank(node: dict, state: Optional[dict]) -> int:
+    if not state:
+        return 1
+    sig = node_signature(node)
+    if sig in state.get("usable_sigs", ()): return 0
+    if sig in state.get("failed_sigs", ()): return 2
+    return 1
+
+def _rotation_key(node: dict, seed: str) -> str:
+    return hashlib.sha256((seed + "|" + node_signature(node)).encode()).hexdigest()
+
+def load_probe_state(path: str) -> dict:
+    try:
+        d = json.load(open(path, encoding="utf-8"))
+        return {"usable_sigs": set(d.get("usable_sigs", [])),
+                "failed_sigs": set(d.get("failed_sigs", [])),
+                "cycle": d.get("cycle", 0)}
+    except Exception:
+        return {"usable_sigs": set(), "failed_sigs": set(), "cycle": 0}
+
+def save_probe_state(path: str, probed_sigs, usable_sigs, cycle: int) -> None:
+    failed = sorted(set(probed_sigs) - set(usable_sigs))[-20000:]
+    data = {"cycle": cycle, "updated_at": datetime.now(timezone.utc).isoformat(),
+            "usable_sigs": sorted(set(usable_sigs))[-5000:],
+            "failed_sigs": failed}
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, path)
+
+def select_candidates(nodes: List[dict], cap: int, resolve=None,
+                      state: Optional[dict] = None,
+                      seed: Optional[str] = None) -> List[dict]:
     """Stratified priority selection with host spread per stratum.
     Each stratum gets its quota of the cap; zap_class slots go to
     CF-fronted nodes first. Unused quota flows bucket-aware
     (_FILL_ORDER: zap first, reality last)."""
-    ordered = sorted(nodes, key=lambda n: probe_priority(n, n.get("_src", 0)))
+    seed = seed or str(int(time.time() // 21600))
+    ordered = sorted(nodes, key=lambda n: (
+        _state_rank(n, state), probe_priority(n, n.get("_src", 0))[:3],
+        _rotation_key(n, seed)))
     if cap <= 0:
         return ordered
     if len(ordered) <= cap:
@@ -847,23 +897,37 @@ def select_candidates(nodes: List[dict], cap: int, resolve=None) -> List[dict]:
     # deadline cut must fall on reality/rest, never on zap), then
     # priority order inside each class.
     picked.sort(key=lambda n: (0 if _bucket(n) == "zap_class" else 1,
-                               probe_priority(n, n.get("_src", 0))))
+                               _state_rank(n, state),
+                               probe_priority(n, n.get("_src", 0))[:3],
+                               _rotation_key(n, seed)))
     return picked[:cap]
 
 
 def zap_rescue_candidates(nodes: List[dict], probed_sigs, cap: int,
-                          resolve=None) -> List[dict]:
+                          resolve=None, state=None, seed=None) -> List[dict]:
     """Next slice of unprobed zap_class nodes for a rescue pass:
     CF-fronted first, host-spread, excluding already-probed
     signatures. Empty when the zap pool is exhausted."""
     pool = [n for n in nodes
             if _bucket(n) == "zap_class"
             and node_signature(n) not in probed_sigs]
-    pool.sort(key=lambda n: probe_priority(n, n.get("_src", 0)))
+    seed = seed or str(int(time.time() // 21600))
+    pool.sort(key=lambda n: (_state_rank(n, state),
+                             probe_priority(n, n.get("_src", 0))[:3],
+                             _rotation_key(n, seed)))
     ordered = _zap_ordered(pool, resolve=resolve)
     fronted = _zap_fronted_count(pool, ordered, resolve=resolve)
     return _zap_pick(ordered, cap, fronted)
 
+
+def general_rescue_candidates(nodes: List[dict], probed_sigs, cap: int,
+                              state=None, seed=None) -> List[dict]:
+    pool = [n for n in nodes if node_signature(n) not in probed_sigs]
+    seed = seed or str(int(time.time() // 21600))
+    pool.sort(key=lambda n: (_state_rank(n, state),
+                             probe_priority(n, n.get("_src", 0))[:3],
+                             _rotation_key(n, seed)))
+    return _host_spread(pool, cap)
 
 def collect_candidates(source_texts: List[Tuple[int, str]]) -> List[dict]:
     """Parse + dedupe across sources. Each node remembers its earliest
@@ -1215,6 +1279,61 @@ def _ranked(usable: List[dict]):
     return out
 
 
+def swapped_uri(node: dict, swap_ip: str) -> str:
+    """URI for the exact swapped config prove_zap data-proved."""
+    uri = node["uri"]
+    server_name = _tls_server_name(node)
+    if node["scheme"] == "vmess":
+        raw = uri[len("vmess://"):].split("#", 1)[0]
+        raw += "=" * (-len(raw) % 4)
+        obj = json.loads(base64.b64decode(raw).decode("utf-8"))
+        obj["add"] = swap_ip
+        if not obj.get("sni") and server_name:
+            obj["sni"] = server_name
+        return "vmess://" + base64.b64encode(
+            json.dumps(obj, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    parts = urllib.parse.urlsplit(uri.split("#", 1)[0])
+    auth = urllib.parse.quote(urllib.parse.unquote(parts.username or ""), safe="")
+    if parts.password:
+        auth += ":" + urllib.parse.quote(urllib.parse.unquote(parts.password), safe="")
+    host = "[%s]" % swap_ip if ":" in swap_ip else swap_ip
+    netloc = "%s@%s:%s" % (auth, host, parts.port or node.get("port", 443))
+    query = dict(urllib.parse.parse_qsl(parts.query, keep_blank_values=True))
+    if not query.get("sni") and server_name:
+        query["sni"] = server_name
+    return urllib.parse.urlunsplit((parts.scheme, netloc, parts.path,
+                                    urllib.parse.urlencode(query), ""))
+
+def expand_swap_variants(usable, flags, swap_infos, max_per_group=3):
+    """Publish each data-proved swapped address once per identity group.
+    This restores the old variant multiplication without diluting ⚡:
+    every added entry is the exact config that returned 204."""
+    out_u, out_f, out_i = list(usable), list(flags), list(swap_infos)
+    existing = {node_signature(u["node"]) for u in usable}
+    seen_groups = set(); added = 0
+    for i, u in enumerate(list(usable)):
+        if not flags[i]:
+            continue
+        group = swap_identity(u["node"])
+        if group in seen_groups:
+            continue
+        seen_groups.add(group)
+        for swap_ip, lat in (swap_infos[i].get("swap_ips") or [])[:max_per_group]:
+            if swap_ip == u["node"].get("host"):
+                continue
+            node = swapped_node(u["node"], swap_ip)
+            node["uri"] = swapped_uri(u["node"], swap_ip)
+            sig = node_signature(node)
+            if sig in existing:
+                continue
+            existing.add(sig)
+            entry = dict(u); entry["node"] = node
+            entry["latency_ms"] = lat if lat is not None else u["latency_ms"]
+            info = dict(swap_infos[i]); info["variant"] = True
+            info["swap_ip"] = swap_ip; info["swap_latency_ms"] = lat
+            out_u.append(entry); out_f.append(True); out_i.append(info); added += 1
+    return out_u, out_f, out_i, added
+
 def build_subscription(usable: List[dict], flags: List[bool]) -> str:
     """Base64 subscription body: renamed URIs, fastest first. `flags`
     are the final swap-proven ⚡ flags from prove_zap()."""
@@ -1295,7 +1414,7 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
 def fetch_source(url: str, timeout: float = 25.0) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "kt-probe/%s" % VERSION})
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read(6 * 1024 * 1024)
+        raw = resp.read(12 * 1024 * 1024)
     return raw.decode("utf-8", "replace")
 
 
@@ -1487,7 +1606,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         return 1
 
     candidates = collect_candidates(texts)
-    selected = select_candidates(candidates, args.max_candidates)
+    state_path = os.path.join(args.out_dir, "probe_state.json")
+    probe_state = load_probe_state(state_path)
+    cycle_seed = str(int(time.time() // 21600))
+    selected = select_candidates(candidates, args.max_candidates,
+                                 state=probe_state, seed=cycle_seed)
     # Kaser is Omar's own source: always probe every Kaser node.
     sel_sigs = {node_signature(n) for n in selected}
     selected = [n for n in candidates if n.get("_kaser")][:100] + \
@@ -1575,15 +1698,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         tls_cdn_usable = sum(1 for u in usable if is_swap_candidate(u["node"]))
         if tls_cdn_usable >= ZAP_MIN_USABLE:
             break
-        batch = zap_rescue_candidates(candidates, probed_sigs, ZAP_RESCUE_CAP)
+        batch = zap_rescue_candidates(candidates, probed_sigs, ZAP_RESCUE_CAP,
+                                      state=probe_state, seed=cycle_seed)
         if not batch:
             break
+        before = sum(1 for u in usable if is_swap_candidate(u["node"]))
         rescue_rounds += 1
         rescue_probed += len(batch)
         rescue_usable += probe_batch(batch)
+        gained = sum(1 for u in usable if is_swap_candidate(u["node"])) - before
+        if gained <= max(1, len(batch) // 400):
+            print("zap rescue low yield %d/%d; reallocating remaining budget" % (gained, len(batch)))
+            break
         print("zap rescue round %d: probed +%d, usable tls+CDN now %d"
               % (rescue_rounds, len(batch),
                  sum(1 for u in usable if is_swap_candidate(u["node"]))))
+    general_rescue_probed = 0; general_rescue_usable = 0
+    while len(usable) < 180 and time.time() < deadline_ts:
+        batch = general_rescue_candidates(candidates, probed_sigs, 1200,
+                                          state=probe_state, seed=cycle_seed)
+        if not batch: break
+        general_rescue_probed += len(batch)
+        gained = probe_batch(batch); general_rescue_usable += gained
+        if gained <= max(1, len(batch) // 400): break
     usable.sort(key=lambda u: (u["latency_ms"] is None, u["latency_ms"] or 0))
     print("probed: %d, usable: %d, stages: %s" % (probed, len(usable), stages))
 
@@ -1611,6 +1748,19 @@ def main(argv: Optional[List[str]] = None) -> int:
     usable = [usable[i] for i in order]
     flags = [flags[i] for i in order]
     swap_infos = [swap_infos[i] for i in order]
+    proven_usable_sigs = {node_signature(u["node"]) for u in usable}
+    usable, flags, swap_infos, variant_added = expand_swap_variants(
+        usable, flags, swap_infos)
+    order = sorted(range(len(usable)), key=lambda i: (
+        0 if flags[i] else 1, usable[i]["latency_ms"] or 10 ** 9))
+    usable = [usable[i] for i in order]; flags = [flags[i] for i in order]
+    swap_infos = [swap_infos[i] for i in order]
+    try:
+        save_probe_state(state_path, probed_sigs,
+                         proven_usable_sigs,
+                         int(probe_state.get("cycle", 0)) + 1)
+    except Exception as exc:
+        print("probe state save failed: %s" % type(exc).__name__)
     print("zap: candidates=%d (groups %d), swap-proven=%d (groups %d), "
           "skipped-deadline=%d"
           % (swap_meta["zap_candidates"], swap_meta["zap_candidate_groups"],
@@ -1650,6 +1800,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "zap_rescue_rounds": rescue_rounds,
             "zap_rescue_probed": rescue_probed,
             "zap_rescue_usable": rescue_usable,
+            "general_rescue_probed": general_rescue_probed,
+            "general_rescue_usable": general_rescue_usable,
+            "variant_added": variant_added,
+            "probe_state_cycle": int(probe_state.get("cycle", 0)) + 1,
+            "rotation_seed": cycle_seed,
             "candidates_probed": probed,
             "stages": stages,
             "budget_total_seconds": args.total_budget,
