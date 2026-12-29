@@ -833,6 +833,11 @@ QUALITY_PROVEN_MIN_TESTS = 2
 QUALITY_PROVEN_MIN_OK_RATE = 2.0 / 3.0
 QUALITY_FAST_MS = 1000
 MAX_PUBLISHED_PER_PROTOCOL = 300    # quality-first cap; Kaser exempt
+# Omar order (30 Dec): non-Kaser published speed in the name must be
+# 0.0s..0.7s. Name latency is entry latency_ms (display_name), so
+# anything above 700ms is not published. Kaser is exempt. ⚡ meaning
+# is unchanged: data-proven address swap only.
+MAX_PUBLISHED_LATENCY_MS = 700
 
 def _state_rank(node: dict, state: Optional[dict]) -> int:
     if not state:
@@ -1056,17 +1061,22 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
         rows.append((key, i))
     rows.sort()
     out_u, out_f, out_i, counts = [], [], [], {}
-    dropped_cap = 0; tiers: Dict[str, int] = {}
+    dropped_cap = 0; dropped_speed = 0; tiers: Dict[str, int] = {}
     for _key, i in rows:
         entry = usable[i]; scheme = entry["node"]["scheme"]
         if not entry["node"].get("_kaser"):
+            lat = entry.get("latency_ms")
+            if lat is None or lat > MAX_PUBLISHED_LATENCY_MS:
+                dropped_speed += 1; continue
             counts[scheme] = counts.get(scheme, 0) + 1
             if counts[scheme] > MAX_PUBLISHED_PER_PROTOCOL:
                 dropped_cap += 1; continue
         tiers[entry["quality_tier"]] = tiers.get(entry["quality_tier"], 0) + 1
         out_u.append(entry); out_f.append(flags[i]); out_i.append(swap_infos[i])
     stats = {"quality_tiers": tiers, "quality_dropped_cap": dropped_cap,
+             "quality_dropped_speed": dropped_speed,
              "quality_criteria": {
+                 "max_published_latency_ms_non_kaser": MAX_PUBLISHED_LATENCY_MS,
                  "carried_max_age_s": CARRY_MAX_AGE_S,
                  "carried_min_ok_rate_n_ge_4": QUALITY_MIN_CARRIED_OK_RATE,
                  "carried_max_latency_ms": QUALITY_MAX_CARRIED_LATENCY_MS,

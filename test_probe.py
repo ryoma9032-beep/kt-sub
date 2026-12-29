@@ -916,7 +916,7 @@ class QualityPurificationTests(unittest.TestCase):
 
     def test_kaser_zap_first_and_veteran_before_one_shot(self):
         one = self._e("one.example.com", lat=50, n=1, ok=1)
-        vet = self._e("vet.example.com", lat=800, n=10, ok=9)
+        vet = self._e("vet.example.com", lat=600, n=10, ok=9)
         kas = self._e("kas.example.com", lat=900, n=1, ok=1, kaser=True)
         rest = self._e("rest.example.com", lat=10, n=10, ok=10)
         usable = [one, vet, kas, rest]
@@ -961,3 +961,19 @@ class QualityPurificationTests(unittest.TestCase):
         self.assertIn("kas.example.com", hosts)
         self.assertNotIn("h4.example.com", hosts)
         self.assertEqual(stats["quality_dropped_cap"], 2)
+
+    def test_non_kaser_speed_over_0_7s_dropped_kaser_exempt(self):
+        usable = [self._e("edge.example.com", lat=700),
+                  self._e("over.example.com", lat=701),
+                  self._e("slow.example.com", lat=11300),
+                  self._e("kas.example.com", lat=5000, kaser=True)]
+        flags = [True, True, False, True]
+        infos = [{"swap_latency_ms": u["latency_ms"]} for u in usable]
+        out, out_f, _i, stats = probe.purify_and_rank(
+            usable, flags, infos, now=10000)
+        hosts = [u["node"]["host"] for u in out]
+        self.assertEqual(set(hosts), {"edge.example.com", "kas.example.com"})
+        self.assertEqual(stats["quality_dropped_speed"], 2)
+        self.assertEqual(
+            stats["quality_criteria"]["max_published_latency_ms_non_kaser"],
+            700)
