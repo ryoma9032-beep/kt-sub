@@ -977,3 +977,61 @@ class QualityPurificationTests(unittest.TestCase):
         self.assertEqual(
             stats["quality_criteria"]["max_published_latency_ms_non_kaser"],
             700)
+
+class EgyptMeasureTest(unittest.TestCase):
+    def _e(self, host, lat=300, kaser=False, port=443):
+        node = {"scheme": "vless", "host": host, "port": port,
+                "uri": "vless://u@%s:%d?security=tls&type=ws#x" % (host, port)}
+        if kaser:
+            node["_kaser"] = True
+        return {"node": node, "latency_ms": lat}
+
+    def test_egypt_estimate_and_kaser_never_sent(self):
+        usable = [self._e("a.example.com", 300), self._e("a.example.com", 350),
+                  self._e("kas.example.com", 1000, kaser=True)]
+        seen = []
+        def fake(host, port):
+            seen.append(host)
+            return 45
+        stats = probe.egypt_measure_entries(
+            usable, flags=[True, True, True],
+            swap_infos=[{"swap_ip": "104.20.41.120"}] * 3,
+            measure_fn=fake)
+        self.assertEqual(seen, ["104.20.41.120"])  # swapped addr, no Kaser
+        self.assertEqual(usable[0]["egypt_est_ms"], 345)
+        self.assertEqual(probe.display_latency_ms(usable[0]), 345)
+        self.assertEqual(usable[0]["latency_source"],
+                         "egypt_tcp+runner_data_estimate")
+        self.assertNotIn("egypt_est_ms", usable[2])
+        self.assertEqual(stats["measured"], 2)
+
+    def test_egypt_failure_falls_back_labelled(self):
+        usable = [self._e("a.example.com", 300)]
+        stats = probe.egypt_measure_entries(
+            usable, flags=[True], swap_infos=[{}],
+            measure_fn=lambda h, p: None)
+        self.assertEqual(probe.display_latency_ms(usable[0]), 300)
+        self.assertEqual(usable[0]["latency_source"], "runner_data")
+        self.assertEqual(stats["failed"], 1)
+
+    def test_purify_filters_on_egypt_estimate(self):
+        e = self._e("a.example.com", 680)
+        e["egypt_tcp_ms"] = 45
+        e["egypt_est_ms"] = 725  # runner 0.68s but Egypt est over cap
+        out, _f, _i, stats = probe.purify_and_rank(
+            [e], [False], [{}], now=10000)
+        self.assertEqual(out, [])
+        self.assertEqual(stats["quality_dropped_speed"], 1)
+
+
+class EgyptZapOnlyTest(unittest.TestCase):
+    def test_non_zap_not_measured(self):
+        node = {"scheme": "vless", "host": "a.example.com", "port": 443,
+                "uri": "vless://u@a.example.com:443?security=tls#x"}
+        usable = [{"node": node, "latency_ms": 300}]
+        seen = []
+        probe.egypt_measure_entries(
+            usable, flags=[False], swap_infos=[{}],
+            measure_fn=lambda h, p: seen.append(h) or 40)
+        self.assertEqual(seen, [])
+        self.assertEqual(usable[0]["latency_source"], "runner_data_non_zap")

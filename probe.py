@@ -838,6 +838,122 @@ MAX_PUBLISHED_PER_PROTOCOL = 300    # quality-first cap; Kaser exempt
 # anything above 700ms is not published. Kaser is exempt. ⚡ meaning
 # is unchanged: data-proven address swap only.
 MAX_PUBLISHED_LATENCY_MS = 700
+# Omar order (30 Dec): measure speed as Egypt sees it. latency_ms is the
+# runner-side through-node data RTT; the user-side leg (Egypt -> node)
+# is measured for real by a Globalping probe physically in Egypt
+# (TCP connect timing, http measurement). egypt_est_ms = egypt_tcp_ms +
+# latency_ms is an ESTIMATE of Egypt through-latency, labelled as such
+# in results.json (latency_source); it is never presented as a direct
+# Egypt through-node measurement. Kaser endpoints are never sent to
+# the third party (exempt from the speed cap anyway). Any failure
+# (429/no probe/timeout) falls back to runner latency, source-labelled.
+EGYPT_MEASURE_CAP = 200          # unique endpoints; unauth limit 250/h/IP
+EGYPT_MEASURE_DEADLINE_S = 150
+GLOBALPING_API = "https://api.globalping.io/v1/measurements"
+
+def display_latency_ms(entry: dict):
+    """Latency printed in the name / used by the 0.7s purification:
+    Egypt estimate when measured, else runner latency."""
+    est = entry.get("egypt_est_ms")
+    return est if est is not None else entry.get("latency_ms")
+
+def _globalping_egypt_tcp(host: str, port: int, timeout: float = 20.0):
+    """One Egypt-probe TCP connect timing (ms) or None. HTTP HEAD
+    measurement: timings.tcp is reported even when TLS/HTTP fails,
+    which is exactly the user-side leg we need."""
+    body = json.dumps({
+        "type": "http", "target": host,
+        "locations": [{"country": "EG"}], "limit": 1,
+        "measurementOptions": {"port": int(port), "protocol": "HTTPS",
+                               "request": {"method": "HEAD", "path": "/"}},
+    }).encode()
+    headers = {"Content-Type": "application/json",
+               "User-Agent": "kt-probe/%s" % VERSION}
+    token = os.environ.get("GLOBALPING_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(GLOBALPING_API, data=body, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        mid = json.loads(resp.read().decode()).get("id")
+    if not mid:
+        return None
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        time.sleep(1.5)
+        req = urllib.request.Request(GLOBALPING_API + "/" + mid,
+                                     headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode())
+        if data.get("status") == "finished":
+            for r in data.get("results", []):
+                if r.get("probe", {}).get("country") != "EG":
+                    continue
+                tcp = (r.get("result", {}).get("timings") or {}).get("tcp")
+                return int(tcp) if tcp is not None else None
+            return None
+    return None
+
+def egypt_measure_entries(usable, flags=None, swap_infos=None,
+                          cap: int = EGYPT_MEASURE_CAP,
+                          deadline_s: float = EGYPT_MEASURE_DEADLINE_S,
+                          measure_fn=None) -> dict:
+    """Attach egypt_tcp_ms/egypt_est_ms/latency_source to ⚡
+    address-swap entries only (Omar 30 Dec: Egypt measurement from
+    the address-changing servers specifically), measured against the
+    swapped address itself. Non-⚡ and Kaser keep runner latency."""
+    stats = {"provider": "globalping", "probe_country": "EG",
+             "method": "egypt_tcp_plus_runner_data_estimate",
+             "measured": 0, "failed": 0, "skipped_cap": 0,
+             "unique_endpoints": 0}
+    if os.environ.get("KT_EGYPT_MEASURE", "1") == "0":
+        stats["disabled"] = True
+        return stats
+    measure_fn = measure_fn or _globalping_egypt_tcp
+    endpoints = {}
+    order = sorted(range(len(usable)),
+                   key=lambda i: usable[i].get("latency_ms") or 10**9)
+    for i in order:
+        entry = usable[i]; node = entry["node"]
+        if node.get("_kaser"):
+            entry["latency_source"] = "runner_data_kaser_exempt"
+            continue
+        if flags is not None and not flags[i]:
+            entry["latency_source"] = "runner_data_non_zap"
+            continue
+        swap_ip = (swap_infos[i].get("swap_ip")
+                   if swap_infos and i < len(swap_infos) else None)
+        target = swap_ip or node.get("host", "")
+        key = (target, int(node.get("port") or 443))
+        endpoints.setdefault(key, []).append(entry)
+    stats["unique_endpoints"] = len(endpoints)
+    keys = list(endpoints)[:cap]
+    stats["skipped_cap"] = len(endpoints) - len(keys)
+    results = {}
+    started = time.time()
+    def one(key):
+        try:
+            return key, measure_fn(key[0], key[1])
+        except Exception:
+            return key, None
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+        futs = [pool.submit(one, k) for k in keys]
+        for fut in concurrent.futures.as_completed(futs):
+            if time.time() - started > deadline_s:
+                break
+            key, tcp = fut.result()
+            results[key] = tcp
+    for key, entries in endpoints.items():
+        tcp = results.get(key)
+        for entry in entries:
+            if tcp is not None and entry.get("latency_ms") is not None:
+                entry["egypt_tcp_ms"] = tcp
+                entry["egypt_est_ms"] = int(entry["latency_ms"]) + int(tcp)
+                entry["latency_source"] = "egypt_tcp+runner_data_estimate"
+                stats["measured"] += 1
+            else:
+                entry["latency_source"] = "runner_data"
+                stats["failed"] += 1
+    return stats
 
 def _state_rank(node: dict, state: Optional[dict]) -> int:
     if not state:
@@ -1055,7 +1171,9 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
         group = 0 if (kaser and zap) else 1 if zap else 2 if kaser else 3
         swap_lat = (swap_infos[i].get("swap_latency_ms")
                     if zap and i < len(swap_infos) else None)
-        eff_lat = swap_lat if swap_lat is not None else entry.get("latency_ms")
+        eff_lat = display_latency_ms(entry)
+        if eff_lat is None:
+            eff_lat = swap_lat
         key = (group, prof["quality_class"], -prof["wilson"],
                eff_lat if eff_lat is not None else 10 ** 9, prof["age_s"])
         rows.append((key, i))
@@ -1065,7 +1183,7 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
     for _key, i in rows:
         entry = usable[i]; scheme = entry["node"]["scheme"]
         if not entry["node"].get("_kaser"):
-            lat = entry.get("latency_ms")
+            lat = display_latency_ms(entry)
             if lat is None or lat > MAX_PUBLISHED_LATENCY_MS:
                 dropped_speed += 1; continue
             counts[scheme] = counts.get(scheme, 0) + 1
@@ -1608,7 +1726,7 @@ def expand_swap_variants(usable, flags, swap_infos, max_per_group=3):
 def build_subscription(usable: List[dict], flags: List[bool]) -> str:
     """Base64 subscription body: renamed URIs, fastest first. `flags`
     are the final swap-proven ⚡ flags from prove_zap()."""
-    lines = [rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])
+    lines = [rename_uri(u["node"], rank, display_latency_ms(u), cdn=flags[i])
              for i, (u, rank) in enumerate(_ranked(usable))]
     return base64.b64encode("\n".join(lines).encode("utf-8")).decode("ascii")
 
@@ -1663,6 +1781,9 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
          "host": u["node"]["host"],
          "port": u["node"]["port"],
          "latency_ms": u["latency_ms"],
+         "egypt_tcp_ms": u.get("egypt_tcp_ms"),
+         "egypt_est_ms": u.get("egypt_est_ms"),
+         "latency_source": u.get("latency_source", "runner_data"),
          "setup_ms": u.get("setup_ms"),
          "cert_pin": bool(u.get("cert_pin")),
          "cdn": 1 if flags[i] else 0,
@@ -1676,7 +1797,7 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
          "proof_age_s": u.get("proof_age_s"),
          "carried": 1 if u.get("stage") == "carried" else 0,
          "fingerprint": fingerprint(u["node"]["uri"]),
-         "uri": rename_uri(u["node"], rank, u["latency_ms"], cdn=flags[i])}
+         "uri": rename_uri(u["node"], rank, display_latency_ms(u), cdn=flags[i])}
         for i, (u, rank) in enumerate(_ranked(usable))]
     with open(os.path.join(out_dir, "results.json"), "w", encoding="utf-8") as fh:
         json.dump(results, fh, ensure_ascii=False, indent=1)
@@ -2043,6 +2164,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     proven_usable_sigs = {node_signature(u["node"]) for u in usable}
     usable, flags, swap_infos, variant_added = expand_swap_variants(
         usable, flags, swap_infos)
+    # Egypt-side leg (Omar 30 Dec): real Egypt probe TCP timing added
+    # to runner data RTT; final purify ranks/filters on that estimate.
+    egypt_stats = egypt_measure_entries(usable, flags=flags,
+                                        swap_infos=swap_infos)
+    print("egypt measure: %s" % egypt_stats)
     usable, flags, swap_infos, quality_stats = purify_and_rank(
         usable, flags, swap_infos, state=probe_state)
     try:
@@ -2093,7 +2219,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             "zap_rescue_usable": rescue_usable,
             "general_rescue_probed": general_rescue_probed,
             "general_rescue_usable": general_rescue_usable,
-            "variant_added": variant_added, **quality_stats,
+            "variant_added": variant_added,
+            "egypt_measurement": egypt_stats, **quality_stats,
             "probe_state_cycle": int(probe_state.get("cycle", 0)) + 1,
             "baseline_direct": baseline,
             "source_stats": source_stats(texts, candidates),
