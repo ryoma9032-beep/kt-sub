@@ -1041,6 +1041,40 @@ class EgyptMeasureTest(unittest.TestCase):
             measure_fn=lambda h, p: 50)
         self.assertEqual(out[0]["egypt_est_ms"], 250)
 
+    def test_zap_fast_original_slow_group_swap_survives(self):
+        # 101->27 collapse: group representative swap RTT 2.5s, but
+        # each member's published original config is fast and proven.
+        # Whole proven group must not drop on the representative.
+        entries = [self._e("a.example.com", 200),
+                   self._e("b.example.com", 650)]
+        infos = [{"swap_latency_ms": 2500, "swap_ip": "104.20.41.120"}] * 2
+        out, out_f, _i, stats = probe.purify_and_rank(
+            entries, [True, True], infos, now=10000)
+        self.assertEqual(len(out), 2)
+        self.assertEqual(stats["quality_dropped_speed_zap"], 0)
+        self.assertEqual(probe.display_latency_ms(out[0]), 200)
+        # Egypt estimate bases on fastest proven config, not swap-only.
+        probe.egypt_measure_entries(
+            out, flags=out_f, swap_infos=infos,
+            measure_fn=lambda h, p: 45)
+        self.assertEqual(sorted(e["egypt_est_ms"] for e in out), [245, 695])
+        out2, _f2, _i2, _s2 = probe.purify_and_rank(
+            out, out_f, infos, now=10000)
+        self.assertEqual(len(out2), 2)
+
+    def test_write_outputs_swap_proven_is_published(self):
+        import tempfile
+        e = self._e("a.example.com", 200)
+        with tempfile.TemporaryDirectory() as d:
+            r = probe.write_outputs(
+                d, [e], {"generated_at": "x"}, flags=[True],
+                swap_infos=[{"zap_candidate": True, "swap_proven": True,
+                             "swap_ip": "104.20.41.120"}],
+                swap_meta={"swap_proven": 101, "swap_proven_groups": 27})
+        self.assertEqual(r["swap_proven"], 1)
+        self.assertEqual(r["swap_proven_published"], 1)
+        self.assertEqual(r["swap_proven_before_purification"], 101)
+
 
 class EgyptZapOnlyTest(unittest.TestCase):
     def test_non_zap_not_measured(self):

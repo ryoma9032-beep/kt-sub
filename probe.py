@@ -853,15 +853,22 @@ GLOBALPING_API = "https://api.globalping.io/v1/measurements"
 
 def display_latency_ms(entry: dict):
     """Latency printed in the name / used by the 0.7s purification:
-    Egypt estimate when measured; for ⚡ the data-proven SWAPPED
-    config latency (the config actually published), never the slow
-    original-address latency that caused the 107->40 collapse;
-    else runner latency."""
+    Egypt estimate when measured; else the FASTEST data-proven
+    config for this entry. A ⚡ entry publishes its original address
+    and can change address, so both its own original-address RTT and
+    the group representative's swapped-address RTT are proven
+    configs. Using only the representative swap RTT dropped whole
+    proven groups (101 proven -> 27 published, 30 Dec) even when
+    every member's published original config was fast; using only
+    the original RTT caused the earlier 107->40 collapse when the
+    swapped config was the fast one. Min of the two proven RTTs is
+    the speed the user can actually get from this entry."""
     est = entry.get("egypt_est_ms")
     if est is not None:
         return est
-    swap_lat = entry.get("swap_latency_ms")
-    return swap_lat if swap_lat is not None else entry.get("latency_ms")
+    lats = [x for x in (entry.get("latency_ms"),
+                        entry.get("swap_latency_ms")) if x is not None]
+    return min(lats) if lats else None
 
 def _globalping_egypt_tcp(host: str, port: int, timeout: float = 20.0):
     """One Egypt-probe TCP connect timing (ms) or None. HTTP HEAD
@@ -951,9 +958,10 @@ def egypt_measure_entries(usable, flags=None, swap_infos=None,
     for key, entries in endpoints.items():
         tcp = results.get(key)
         for entry in entries:
-            base_lat = entry.get("swap_latency_ms")
-            if base_lat is None:
-                base_lat = entry.get("latency_ms")
+            # Base on the fastest proven config (original or swapped),
+            # matching display_latency_ms; swap-only base re-dropped
+            # fast-original ⚡ groups at the Egypt stage.
+            base_lat = display_latency_ms(entry)
             if tcp is not None and base_lat is not None:
                 entry["egypt_tcp_ms"] = tcp
                 entry["egypt_base_ms"] = int(base_lat)
@@ -1192,13 +1200,17 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
         rows.append((key, i))
     rows.sort()
     out_u, out_f, out_i, counts = [], [], [], {}
-    dropped_cap = 0; dropped_speed = 0; tiers: Dict[str, int] = {}
+    dropped_cap = 0; dropped_speed = 0; dropped_speed_zap = 0
+    tiers: Dict[str, int] = {}
     for _key, i in rows:
         entry = usable[i]; scheme = entry["node"]["scheme"]
         if not entry["node"].get("_kaser"):
             lat = display_latency_ms(entry)
             if lat is None or lat > MAX_PUBLISHED_LATENCY_MS:
-                dropped_speed += 1; continue
+                dropped_speed += 1
+                if flags[i]:
+                    dropped_speed_zap += 1
+                continue
             counts[scheme] = counts.get(scheme, 0) + 1
             if counts[scheme] > MAX_PUBLISHED_PER_PROTOCOL:
                 dropped_cap += 1; continue
@@ -1206,6 +1218,8 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
         out_u.append(entry); out_f.append(flags[i]); out_i.append(swap_infos[i])
     stats = {"quality_tiers": tiers, "quality_dropped_cap": dropped_cap,
              "quality_dropped_speed": dropped_speed,
+             "quality_dropped_speed_zap": dropped_speed_zap,
+             "zap_published_after_purify": sum(1 for f in out_f if f),
              "quality_criteria": {
                  "max_published_latency_ms_non_kaser": MAX_PUBLISHED_LATENCY_MS,
                  "carried_max_age_s": CARRY_MAX_AGE_S,
@@ -1778,9 +1792,15 @@ def write_outputs(out_dir: str, usable: List[dict], meta: dict,
     results = dict(meta)
     results["usable_count"] = len(usable)
     results["cdn_count"] = sum(1 for f in flags if f)
-    results["swap_proven"] = sum(1 for f in flags if f)
     if swap_meta:
+        # Pre-purification proof counts stay visible under their own
+        # names; swap_proven is the PUBLISHED ⚡ count. Overwriting
+        # it with the pre-purification 101 hid the 101->27 drop.
         results.update(swap_meta)
+        results["swap_proven_before_purification"] = \
+            swap_meta.get("swap_proven")
+    results["swap_proven"] = sum(1 for f in flags if f)
+    results["swap_proven_published"] = results["swap_proven"]
     by_scheme: Dict[str, int] = {}
     for u in usable:
         by_scheme[u["node"]["scheme"]] = by_scheme.get(u["node"]["scheme"], 0) + 1
