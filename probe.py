@@ -853,9 +853,15 @@ GLOBALPING_API = "https://api.globalping.io/v1/measurements"
 
 def display_latency_ms(entry: dict):
     """Latency printed in the name / used by the 0.7s purification:
-    Egypt estimate when measured, else runner latency."""
+    Egypt estimate when measured; for ⚡ the data-proven SWAPPED
+    config latency (the config actually published), never the slow
+    original-address latency that caused the 107->40 collapse;
+    else runner latency."""
     est = entry.get("egypt_est_ms")
-    return est if est is not None else entry.get("latency_ms")
+    if est is not None:
+        return est
+    swap_lat = entry.get("swap_latency_ms")
+    return swap_lat if swap_lat is not None else entry.get("latency_ms")
 
 def _globalping_egypt_tcp(host: str, port: int, timeout: float = 20.0):
     """One Egypt-probe TCP connect timing (ms) or None. HTTP HEAD
@@ -945,9 +951,13 @@ def egypt_measure_entries(usable, flags=None, swap_infos=None,
     for key, entries in endpoints.items():
         tcp = results.get(key)
         for entry in entries:
-            if tcp is not None and entry.get("latency_ms") is not None:
+            base_lat = entry.get("swap_latency_ms")
+            if base_lat is None:
+                base_lat = entry.get("latency_ms")
+            if tcp is not None and base_lat is not None:
                 entry["egypt_tcp_ms"] = tcp
-                entry["egypt_est_ms"] = int(entry["latency_ms"]) + int(tcp)
+                entry["egypt_base_ms"] = int(base_lat)
+                entry["egypt_est_ms"] = int(base_lat) + int(tcp)
                 entry["latency_source"] = "egypt_tcp+runner_data_estimate"
                 stats["measured"] += 1
             else:
@@ -1068,15 +1078,16 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
     389/⚡95 but ☠️7->0). When the cycle yields zero usable Kaser,
     kaser_failsafe carries the last data-proven Kaser entries even
     though they were probed and failed this cycle, bounded by the
-    same freshness limit: last proof < CARRY_MAX_AGE_S (6h). Older
-    than that they drop and the zero is loud (warning + results
-    fields + guard alert), never silent, never stale-forever."""
+    NO freshness limit (Omar 30 Dec 04:42: Kaser in every feed,
+    never zero; working on his phone while runner proof aged past
+    6h and ☠️ zeroed again). Kaser carry never expires; only a
+    fresh usable Kaser set supersedes it. Non-Kaser keeps 6h."""
     now = now or int(time.time())
     out = []
     for sig, h in (state.get("kept") or {}).items():
         kaser = bool(h.get("kaser"))
         if sig in probed_sigs and not (kaser_failsafe and kaser): continue
-        if now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
+        if not kaser and now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
         n_hist = int(h.get("n", 0) or 0); ok_hist = int(h.get("ok", 0) or 0)
         rate = ok_hist / max(1, n_hist)
         lat = h.get("lat")
@@ -1171,6 +1182,8 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
         group = 0 if (kaser and zap) else 1 if zap else 2 if kaser else 3
         swap_lat = (swap_infos[i].get("swap_latency_ms")
                     if zap and i < len(swap_infos) else None)
+        if zap and swap_lat is not None:
+            entry["swap_latency_ms"] = swap_lat
         eff_lat = display_latency_ms(entry)
         if eff_lat is None:
             eff_lat = swap_lat
@@ -1718,6 +1731,8 @@ def expand_swap_variants(usable, flags, swap_infos, max_per_group=3):
             existing.add(sig)
             entry = dict(u); entry["node"] = node
             entry["latency_ms"] = lat if lat is not None else u["latency_ms"]
+            entry["swap_latency_ms"] = entry["latency_ms"]
+            entry.pop("egypt_est_ms", None); entry.pop("egypt_tcp_ms", None)
             info = dict(swap_infos[i]); info["variant"] = True
             info["swap_ip"] = swap_ip; info["swap_latency_ms"] = lat
             out_u.append(entry); out_f.append(True); out_i.append(info); added += 1

@@ -779,9 +779,11 @@ class C10MemoryTests(unittest.TestCase):
         carried=probe.carried_kept_entries(st,{sig},now=1000+9700,kaser_failsafe=True)
         self.assertEqual(len(carried),1)
         self.assertTrue(carried[0]["kaser_failsafe"]); self.assertTrue(carried[0]["node"]["_kaser"])
-        # Freshness bound: proof older than CARRY_MAX_AGE_S drops loudly.
-        self.assertEqual(probe.carried_kept_entries(
-            st,{sig},now=1000+probe.CARRY_MAX_AGE_S+1,kaser_failsafe=True),[])
+        # No expiry for Kaser (Omar: every feed, never zero): proof
+        # far older than CARRY_MAX_AGE_S still carries.
+        old=probe.carried_kept_entries(
+            st,{sig},now=1000+probe.CARRY_MAX_AGE_S*100,kaser_failsafe=True)
+        self.assertEqual(len(old),1); self.assertTrue(old[0]["kaser_failsafe"])
     def test_kaser_failsafe_never_carries_non_kaser_probed(self):
         st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
         probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":100})],now=1000)
@@ -1022,6 +1024,22 @@ class EgyptMeasureTest(unittest.TestCase):
             [e], [False], [{}], now=10000)
         self.assertEqual(out, [])
         self.assertEqual(stats["quality_dropped_speed"], 1)
+
+    def test_zap_slow_original_fast_swap_survives(self):
+        # 107->40 collapse: original-address latency 3s, swapped
+        # config data-proven at 200ms -> must publish, name on swap.
+        e = self._e("a.example.com", 3000)
+        out, _f, _i, stats = probe.purify_and_rank(
+            [e], [True], [{"swap_latency_ms": 200, "swap_ip": "104.20.41.120"}],
+            now=10000)
+        self.assertEqual(len(out), 1)
+        self.assertEqual(probe.display_latency_ms(out[0]), 200)
+        # Egypt estimate bases on swap latency, not original.
+        probe.egypt_measure_entries(
+            out, flags=[True],
+            swap_infos=[{"swap_ip": "104.20.41.120", "swap_latency_ms": 200}],
+            measure_fn=lambda h, p: 50)
+        self.assertEqual(out[0]["egypt_est_ms"], 250)
 
 
 class EgyptZapOnlyTest(unittest.TestCase):
