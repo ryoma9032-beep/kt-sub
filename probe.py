@@ -13,8 +13,10 @@ address replaced by a Cloudflare edge IP while SNI/Host/path/
 credentials stay pinned; ⚡ survives only where the swapped config
 still returns 204 — the same test the app runs live. Selection gives
 zap_class half the probe budget (CF-fronted first, reality capped),
-and a rescue pass probes deeper zap slices while usable TLS+CDN
-stays under a floor, so ⚡ cannot starve on stale public lists.
+and rescue passes probe deeper zap slices while usable TLS+CDN
+candidates -- and, after the swap proof, proven ⚡ entries -- stay
+under their floors, so ⚡ cannot starve on stale public lists or on
+a candidate count that never converts into proven swaps.
 
   subscription.txt  Base64 body of latency-sorted, renamed URIs
                     (importable directly by PhantomTunnel)
@@ -53,7 +55,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 ACTIVE_SCHEMES = ("vless", "vmess", "trojan")
 TEST_HOST = "cp.cloudflare.com"
 TEST_PORT = 80
@@ -711,6 +713,124 @@ _ZAP_FRONT_CHECK_LIMIT = 4000
 ZAP_MIN_USABLE = 60
 ZAP_RESCUE_CAP = 1200
 ZAP_RESCUE_ROUNDS = 3
+# 31 Dec defect: 168 zap candidates converted to only 51 swap-proven
+# entries pre-purification, yet rescue ran 0 rounds because the floor
+# above counts CANDIDATES, not proven ⚡ -- and the cycle ended at
+# 267s of a 780s budget. The floor that matters is proven entries:
+# after prove_zap, while proven stays under ZAP_MIN_PROVEN and the
+# total budget still has room for a probe slice plus a final swap
+# proof, rescue probes deeper slices and proves only the new entries.
+ZAP_MIN_PROVEN = 60
+# Seconds kept back from the overall deadline for the final swap
+# proof + purification/Egypt/write when a post-proof rescue round
+# probes its slice.
+ZAP_RESCUE_FINAL_RESERVE_S = 150.0
+
+
+def zap_rescue_needed(proven: int, now: float, overall_deadline_ts: float,
+                      rounds_done: int,
+                      reserve_s: float = ZAP_RESCUE_FINAL_RESERVE_S) -> bool:
+    """Post-proof rescue trigger: proven ⚡ under the floor, rounds
+    left, and enough total budget remains for one more probe slice
+    plus the final swap proof reserve. Candidate count is NOT an
+    input -- 168 candidates / 51 proven must fire (31 Dec defect)."""
+    return (proven < ZAP_MIN_PROVEN
+            and rounds_done < ZAP_RESCUE_ROUNDS
+            and now < overall_deadline_ts - reserve_s)
+
+
+def first_swap_deadline(now: float, overall_deadline_ts: float,
+                        reserve_s: float = ZAP_RESCUE_FINAL_RESERVE_S) -> float:
+    """Deadline for the first prove_zap pass. When the remaining
+    budget could still fund a post-proof rescue round, the first
+    proof may not eat the whole remainder (that would re-create the
+    31 Dec starvation with a different cause); it gets half of the
+    non-reserve remainder, and any groups it skips are completed by
+    the final pass. Tight budgets keep the full remainder."""
+    remaining = overall_deadline_ts - now
+    if remaining <= reserve_s + 120.0:
+        return overall_deadline_ts
+    return min(overall_deadline_ts,
+               now + max(60.0, (remaining - reserve_s) / 2.0))
+
+
+def merge_swap_proof(usable, flags, infos, new_entries, new_flags,
+                     new_infos):
+    """Merge a later swap proof into an earlier one, OR-ing proof by
+    swap identity: a group proven in either pass marks every entry
+    of that identity in both, and a group that failed once but proves
+    on a rescue representative gains ⚡ everywhere. New entries whose
+    signature already exists are not duplicated (their proof still
+    counts). Returns (usable, flags, infos, added_count)."""
+    proven_info: Dict[Tuple, dict] = {}
+    for entries, fl, inf in ((usable, flags, infos),
+                             (new_entries, new_flags, new_infos)):
+        for entry, flag, info in zip(entries, fl, inf):
+            if flag:
+                proven_info.setdefault(
+                    swap_identity(entry["node"]), info)
+    merged = list(usable)
+    have = {node_signature(u["node"]) for u in merged}
+    added = 0
+    for entry in new_entries:
+        if node_signature(entry["node"]) not in have:
+            merged.append(entry)
+            have.add(node_signature(entry["node"]))
+            added += 1
+    out_flags: List[bool] = []
+    out_infos: List[dict] = []
+    # Infos for appended entries come from new_infos by signature;
+    # existing entries keep their own info unless proof upgrades it.
+    new_info_by_sig = {node_signature(e["node"]): i
+                       for e, i in zip(new_entries, new_infos)}
+    for idx, entry in enumerate(merged):
+        if idx < len(infos):
+            info = dict(infos[idx])
+        else:
+            info = dict(new_info_by_sig.get(
+                node_signature(entry["node"]),
+                {"zap_candidate": is_swap_candidate(entry["node"]),
+                 "cf_fronted": False, "swap_proven": False,
+                 "swap_ip": None, "swap_latency_ms": None,
+                 "swap_ips": []}))
+        proof = proven_info.get(swap_identity(entry["node"]))
+        if proof is not None:
+            info["swap_proven"] = True
+            if not info.get("swap_ip"):
+                info["swap_ip"] = proof.get("swap_ip")
+                info["swap_latency_ms"] = proof.get("swap_latency_ms")
+                info["swap_ips"] = proof.get("swap_ips") or []
+            out_flags.append(True)
+        else:
+            info["swap_proven"] = False
+            out_flags.append(False)
+        out_infos.append(info)
+    return merged, out_flags, out_infos, added
+
+
+def refresh_swap_meta(meta: dict, usable, flags, infos) -> dict:
+    """Recompute swap_meta counts from the merged usable/flags/infos
+    after rescue rounds, preserving probed/skipped accumulators."""
+    candidates = [u for u in usable if is_swap_candidate(u["node"])]
+    proven = sum(1 for f in flags if f)
+    meta = dict(meta)
+    meta["zap_candidates"] = len(candidates)
+    meta["zap_candidate_groups"] = len(
+        {swap_identity(u["node"]) for u in candidates})
+    meta["cf_fronted_candidates"] = sum(
+        1 for i in infos if i.get("cf_fronted"))
+    meta["swap_proven"] = proven
+    meta["swap_proven_groups"] = len(
+        {swap_identity(u["node"]) for u, f in zip(usable, flags) if f})
+    if proven:
+        meta["zap_zero_reason"] = None
+    elif not candidates:
+        meta["zap_zero_reason"] = "no_tls_cdn_usable"
+    elif not meta.get("swap_probed_groups"):
+        meta["zap_zero_reason"] = "swap_budget_exhausted"
+    else:
+        meta["zap_zero_reason"] = "all_swap_probes_failed"
+    return meta
 
 
 def _zap_ordered(zap_nodes: List[dict], resolve=None) -> List[dict]:
@@ -994,6 +1114,7 @@ def load_probe_state(path: str) -> dict:
     v1 sig-only files migrate transparently."""
     base = {"usable_sigs": set(), "failed_sigs": set(), "cycle": 0,
             "kept": {}, "tried": {}, "banned": {}, "dead": {},
+            "kaser_proven": {},
             "tests": 0, "ok_tests": 0}
     try:
         d = json.load(open(path, encoding="utf-8"))
@@ -1002,7 +1123,7 @@ def load_probe_state(path: str) -> dict:
     base["cycle"] = d.get("cycle", 0)
     base["usable_sigs"] = set(d.get("usable_sigs", []))
     base["failed_sigs"] = set(d.get("failed_sigs", []))
-    for k in ("kept", "tried", "banned", "dead"):
+    for k in ("kept", "tried", "banned", "dead", "kaser_proven"):
         if isinstance(d.get(k), dict): base[k] = d[k]
     base["tests"] = d.get("tests", 0); base["ok_tests"] = d.get("ok_tests", 0)
     return base
@@ -1019,6 +1140,7 @@ def save_probe_state(path: str, probed_sigs, usable_sigs, cycle: int,
             "usable_sigs": sorted(set(usable_sigs))[-5000:],
             "failed_sigs": failed,
             "kept": st.get("kept") or {},
+            "kaser_proven": st.get("kaser_proven") or {},
             "tried": dict(sorted(tried.items(), key=lambda kv: kv[1])[-30000:]),
             "banned": dict(sorted((st.get("banned") or {}).items(),
                                   key=lambda kv: kv[1])[-30000:]),
@@ -1072,6 +1194,76 @@ def update_probe_state(state: dict, outcomes, now: Optional[int] = None) -> dict
     stats["tried_total"] = len(tried)
     return stats
 
+def record_kaser_proven(state: dict, usable, flags=None,
+                        now: Optional[int] = None) -> int:
+    """Merge-only permanent Kaser set (Omar permanence rule, 31 Dec
+    defect): every Kaser entry that reaches a published feed -- base
+    node AND its data-proven swap variants -- is recorded forever and
+    never deleted by an update; deletion is Omar's manual act alone.
+    The 05:05 feed carried \u2620\ufe0f7 = 3 base nodes + 4 swap variants,
+    but only the 3 bases lived in kept-state, so the next all-fail
+    cycle carried \u2620\ufe0f3. Recording the published set itself closes
+    that hole. Returns the size of the proven set."""
+    now = now or int(time.time())
+    proven = state.setdefault("kaser_proven", {})
+    for i, entry in enumerate(usable):
+        node = entry["node"]
+        if not node.get("_kaser"):
+            continue
+        sig = node_signature(node)
+        zap = bool(flags[i]) if flags and i < len(flags) else False
+        h = proven.get(sig)
+        if h is None:
+            h = proven[sig] = {"uri": node["uri"], "scheme": node["scheme"],
+                               "first": now, "zap": False, "lat": None,
+                               "lastok": 0}
+        h["uri"] = node["uri"]; h["scheme"] = node["scheme"]
+        h["zap"] = bool(h.get("zap") or zap)
+        lat = entry.get("swap_latency_ms") or entry.get("latency_ms")
+        if lat:
+            h["lat"] = lat
+        if not entry.get("kaser_failsafe"):
+            h["lastok"] = max(int(h.get("lastok", 0) or 0),
+                              int(entry.get("lastok", 0) or 0), now)
+        h["last_seen"] = now
+    return len(proven)
+
+
+def seed_kaser_proven_from_subscription(state: dict, path: str) -> int:
+    """Seed the permanent Kaser set from the previous published feed
+    (subscription.txt in the checkout, before this cycle overwrites
+    it): every \u2620\ufe0f entry there was data-proven when published, so
+    state loss can never shrink \u2620\ufe0f below the last feed. Merge-only.
+    Returns how many entries were newly seeded."""
+    try:
+        text = open(path, encoding="utf-8").read()
+    except Exception:
+        return 0
+    proven = state.setdefault("kaser_proven", {})
+    added = 0
+    for uri in extract_uris(text):
+        node = parse_uri(uri)
+        if node is None:
+            continue
+        name = node.get("remark", "")
+        if node["scheme"] == "vmess" and "\u2620" not in name:
+            try:
+                body = uri[len("vmess://"):].split("#", 1)[0]
+                name = str(json.loads(b64decode_any(body)).get("ps", ""))
+            except Exception:
+                name = ""
+        if "\u2620" not in name:
+            continue
+        sig = node_signature(node)
+        if sig in proven:
+            continue
+        proven[sig] = {"uri": uri, "scheme": node["scheme"], "first": 0,
+                       "zap": "\u26a1" in name, "lat": None,
+                       "lastok": 0, "last_seen": 0}
+        added += 1
+    return added
+
+
 def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
                          kaser_failsafe: bool = False):
     """Accumulation (c10 kept 1354): kept nodes not probed this cycle
@@ -1079,22 +1271,24 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
     still must pass prove_zap this cycle to earn ⚡. Per-protocol cap
     300, ok-rate then latency (c10 ranking).
 
-    Kaser fail-safe (Omar: kt must not fall, last working Kaser list
-    preserved, 30 Dec): Kaser is probed first every cycle, so the
-    probed-skip above silently zeroed ☠️ whenever every Kaser node
-    failed one cycle despite a data proof hours old (01:01 publish:
-    389/⚡95 but ☠️7->0). When the cycle yields zero usable Kaser,
-    kaser_failsafe carries the last data-proven Kaser entries even
-    though they were probed and failed this cycle, bounded by the
-    NO freshness limit (Omar 30 Dec 04:42: Kaser in every feed,
-    never zero; working on his phone while runner proof aged past
-    6h and ☠️ zeroed again). Kaser carry never expires; only a
-    fresh usable Kaser set supersedes it. Non-Kaser keeps 6h."""
+    Kaser permanence (Omar: kt must not fall, Kaser never deleted by
+    an update, deletion manual by Omar only): Kaser is probed first
+    every cycle, so the probed-skip silently zeroed \u2620\ufe0f whenever
+    every Kaser node failed one cycle (30 Dec 01:01: \u2620\ufe0f7->0), and
+    the zero-only fail-safe still shrank \u2620\ufe0f on partial-fresh cycles
+    and whenever published swap variants were not in kept-state
+    (31 Dec: \u2620\ufe0f7 -> \u2620\ufe0f3). So EVERY proven Kaser entry -- kept
+    bases plus the recorded published set (kaser_proven, variants
+    included) -- is carried every feed regardless of this cycle's
+    probe outcome, with NO freshness limit; fresh usable entries
+    dedupe against the carry in the caller. \u26a1 is still re-earned
+    by prove_zap this cycle, never carried as a mark. Non-Kaser
+    keeps the 6h bound."""
     now = now or int(time.time())
     out = []
     for sig, h in (state.get("kept") or {}).items():
         kaser = bool(h.get("kaser"))
-        if sig in probed_sigs and not (kaser_failsafe and kaser): continue
+        if sig in probed_sigs and not kaser: continue
         if not kaser and now - h.get("lastok", 0) > CARRY_MAX_AGE_S: continue
         n_hist = int(h.get("n", 0) or 0); ok_hist = int(h.get("ok", 0) or 0)
         rate = ok_hist / max(1, n_hist)
@@ -1111,7 +1305,7 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
         if node is None: continue
         node["_kaser"] = kaser
         node["_carried"] = True
-        failsafe = bool(kaser_failsafe and kaser and sig in probed_sigs)
+        failsafe = bool(kaser and sig in probed_sigs)
         node["_kaser_failsafe"] = failsafe
         out.append({"node": node, "verdict": "usable",
                     "latency_ms": lat or 9999, "setup_ms": None,
@@ -1119,9 +1313,30 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
                     "ok_rate": rate,
                     "history_n": n_hist, "history_ok": ok_hist,
                     "lastok": h.get("lastok", 0)})
-    out.sort(key=lambda u: (-u["ok_rate"], u["latency_ms"]))
+    emitted = {node_signature(u["node"]) for u in out}
+    for sig, h in (state.get("kaser_proven") or {}).items():
+        if sig in emitted:
+            continue
+        node = parse_uri(h.get("uri", ""))
+        if node is None:
+            continue
+        node["_kaser"] = True
+        node["_carried"] = True
+        failsafe = sig in probed_sigs
+        node["_kaser_failsafe"] = failsafe
+        out.append({"node": node, "verdict": "usable",
+                    "latency_ms": h.get("lat") or 9999, "setup_ms": None,
+                    "stage": "carried", "kaser_failsafe": failsafe,
+                    "ok_rate": 1.0, "history_n": 0, "history_ok": 0,
+                    "lastok": h.get("lastok", 0)})
+        emitted.add(sig)
+    out.sort(key=lambda u: (0 if u["node"].get("_kaser") else 1,
+                            -u["ok_rate"], u["latency_ms"]))
     capped, counts = [], {}
     for u in out:
+        if u["node"].get("_kaser"):
+            capped.append(u)  # Kaser exempt from the carried cap
+            continue
         p = u["node"]["scheme"]; counts[p] = counts.get(p, 0) + 1
         if counts[p] <= MAX_KEPT_PER_PROTOCOL: capped.append(u)
     return capped
@@ -2039,6 +2254,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     candidates = collect_candidates(texts)
     state_path = os.path.join(args.out_dir, "probe_state.json")
     probe_state = load_probe_state(state_path)
+    seeded = seed_kaser_proven_from_subscription(
+        probe_state, os.path.join(args.out_dir, "subscription.txt"))
+    if seeded:
+        print("kaser proven seeded from previous feed: +%d (total %d)"
+              % (seeded, len(probe_state.get("kaser_proven") or {})))
     cycle_seed = str(int(time.time() // 21600))
     selected = select_candidates(candidates, args.max_candidates,
                                  state=probe_state, seed=cycle_seed)
@@ -2081,12 +2301,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     kaser_attempts: dict = {}
     probed_sigs = set()
 
-    def probe_batch(batch: List[dict]) -> int:
-        """Probe one batch; append usable entries; return usable count."""
+    def probe_batch(batch: List[dict], batch_deadline_ts=None,
+                    sink: Optional[List[dict]] = None) -> int:
+        """Probe one batch; append usable entries (to sink when given,
+        else the main usable list); return usable count. Post-proof
+        rescue passes its own deadline/sink so new entries can be
+        swap-proved and merged without disturbing the proven set."""
         nonlocal probed
         got = 0
+        batch_deadline = deadline_ts if batch_deadline_ts is None \
+            else batch_deadline_ts
         with concurrent.futures.ThreadPoolExecutor(max_workers=probe_concurrency) as pool:
-            futures = {pool.submit(probe_node, n, args.xray, args.timeout, deadline_ts): n
+            futures = {pool.submit(probe_node, n, args.xray, args.timeout, batch_deadline): n
                        for n in batch}
             for fut in concurrent.futures.as_completed(futures):
                 node = futures[fut]
@@ -2104,7 +2330,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if res["verdict"] == "usable":
                     entry = dict(res)
                     entry["node"] = node
-                    usable.append(entry)
+                    (sink if sink is not None else usable).append(entry)
                     got += 1
         return got
 
@@ -2157,19 +2383,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         gained = probe_batch(batch); general_rescue_usable += gained
         if gained <= max(1, len(batch) // 400): break
     state_stats = update_probe_state(probe_state, outcomes)
-    # Kaser fail-safe: zero usable Kaser this cycle must not publish
-    # ☠️=0 while a <6h data-proven Kaser set exists (30 Dec defect).
-    kaser_failsafe = not any(u["node"].get("_kaser") for u in usable)
+    # Kaser permanence: the full proven \u2620\ufe0f set (bases + published
+    # swap variants) is carried every feed; fresh usable dedupes.
+    # Zero-fresh and partial-fresh cycles alike must not shrink \u2620\ufe0f
+    # (30 Dec \u2620\ufe0f7->0, 31 Dec \u2620\ufe0f7->\u2620\ufe0f3 defects).
     carried = carried_kept_entries(probe_state, probed_sigs,
-                                   kaser_failsafe=kaser_failsafe)
-    kaser_failsafe_carried = sum(1 for u in carried
-                                 if u.get("kaser_failsafe"))
-    if kaser_failsafe:
-        print("::warning::kaser usable=0 this cycle; fail-safe carried "
-              "%d last-proven Kaser (freshness bound %ds)"
-              % (kaser_failsafe_carried, CARRY_MAX_AGE_S))
+                                   kaser_failsafe=True)
     have = {node_signature(u["node"]) for u in usable}
     carried = [u for u in carried if node_signature(u["node"]) not in have]
+    kaser_failsafe_carried = sum(1 for u in carried
+                                 if u["node"].get("_kaser"))
+    kaser_failsafe = kaser_failsafe_carried > 0
+    if kaser_failsafe:
+        print("::warning::kaser permanence carried %d proven \u2620\ufe0f "
+              "not fresh-usable this cycle (proven set %d)"
+              % (kaser_failsafe_carried,
+                 len(probe_state.get("kaser_proven") or {})))
     usable.extend(carried)
     print("state: kept=%d banned=%d tried=%d carried=%d new_ok=%d dropped=%d"
           % (state_stats["kept_total"], state_stats["banned_total"],
@@ -2185,11 +2414,88 @@ def main(argv: Optional[List[str]] = None) -> int:
     # the reserved swap_budget when probing used its full share).
     probe_seconds = round(time.time() - probe_started, 1)
     swap_started = time.time()
-    swap_deadline_ts = overall_deadline_ts
+    # The first proof may not consume a remainder that could fund a
+    # post-proof rescue round (31 Dec: 168 candidates -> 51 proven,
+    # rescue 0 rounds, cycle 267s/780s). Groups skipped by the cap
+    # are completed below once the proven floor is met or rescue is
+    # exhausted.
+    rescue_reserve = max(swap_reserve, ZAP_RESCUE_FINAL_RESERVE_S)
     flags, swap_infos, swap_meta = prove_zap(
         usable, xray_bin=args.xray, timeout=args.timeout,
-        deadline_ts=swap_deadline_ts,
+        deadline_ts=first_swap_deadline(swap_started,
+                                        overall_deadline_ts,
+                                        rescue_reserve),
         concurrency=min(probe_concurrency, 16))
+    # Post-proof zap rescue: trigger on PROVEN ⚡, never candidate
+    # count. Each round probes a deeper slice inside the remaining
+    # total budget (keeping the final-proof reserve), proves only
+    # the new entries, and merges proof by swap identity.
+    post_rescue_rounds = 0
+    outcomes_mark = len(outcomes)
+    while zap_rescue_needed(sum(1 for f in flags if f), time.time(),
+                            overall_deadline_ts, post_rescue_rounds,
+                            rescue_reserve):
+        batch = zap_rescue_candidates(candidates, probed_sigs,
+                                      ZAP_RESCUE_CAP,
+                                      state=probe_state, seed=cycle_seed)
+        if not batch:
+            break
+        sink: List[dict] = []
+        probe_batch(batch,
+                    batch_deadline_ts=overall_deadline_ts - rescue_reserve,
+                    sink=sink)
+        post_rescue_rounds += 1
+        rescue_rounds += 1
+        rescue_probed += len(batch)
+        rescue_usable += len(sink)
+        proven_before = sum(1 for f in flags if f)
+        if sink:
+            nflags, ninfos, nmeta = prove_zap(
+                sink, xray_bin=args.xray, timeout=args.timeout,
+                deadline_ts=max(time.time(),
+                                overall_deadline_ts - 30.0),
+                concurrency=min(probe_concurrency, 16))
+            usable, flags, swap_infos, _added = merge_swap_proof(
+                usable, flags, swap_infos, sink, nflags, ninfos)
+            swap_meta["swap_probed_groups"] = \
+                swap_meta.get("swap_probed_groups", 0) + \
+                nmeta.get("swap_probed_groups", 0)
+            swap_meta["swap_skipped_deadline"] = \
+                swap_meta.get("swap_skipped_deadline", 0) + \
+                nmeta.get("swap_skipped_deadline", 0)
+            swap_meta = refresh_swap_meta(swap_meta, usable, flags,
+                                          swap_infos)
+        print("zap post-proof rescue round %d: probed +%d, usable +%d, "
+              "proven ⚡ %d -> %d (floor %d)"
+              % (post_rescue_rounds, len(batch), len(sink),
+                 proven_before, sum(1 for f in flags if f),
+                 ZAP_MIN_PROVEN))
+        if (sum(1 for f in flags if f) <= proven_before
+                and len(sink) <= max(1, len(batch) // 400)):
+            print("zap post-proof rescue low yield; stopping")
+            break
+    if len(outcomes) > outcomes_mark:
+        # Rescue outcomes join probe-state learning exactly once.
+        state_stats = update_probe_state(
+            probe_state, outcomes[outcomes_mark:])
+    # Complete any candidate groups the first-proof cap skipped,
+    # while budget remains; merge ORs proof so a re-probe failure
+    # can never strip an already-proven ⚡.
+    if swap_meta.get("swap_skipped_deadline") and \
+            time.time() < overall_deadline_ts - 30.0:
+        cflags, cinfos, cmeta = prove_zap(
+            usable, xray_bin=args.xray, timeout=args.timeout,
+            deadline_ts=overall_deadline_ts - 30.0,
+            concurrency=min(probe_concurrency, 16))
+        usable, flags, swap_infos, _added = merge_swap_proof(
+            usable, flags, swap_infos, usable, cflags, cinfos)
+        swap_meta["swap_probed_groups"] = \
+            swap_meta.get("swap_probed_groups", 0) + \
+            cmeta.get("swap_probed_groups", 0)
+        swap_meta["swap_skipped_deadline"] = \
+            cmeta.get("swap_skipped_deadline", 0)
+        swap_meta = refresh_swap_meta(swap_meta, usable, flags,
+                                      swap_infos)
     swap_seconds = round(time.time() - swap_started, 1)
     # Purified order (Omar 29 Dec): proven working only; Kaser
     # ☠️⚡ > ⚡ > Kaser ☠️ > rest, elite/proven history before
@@ -2206,6 +2512,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     print("egypt measure: %s" % egypt_stats)
     usable, flags, swap_infos, quality_stats = purify_and_rank(
         usable, flags, swap_infos, state=probe_state)
+    kaser_proven_total = record_kaser_proven(probe_state, usable, flags)
     try:
         save_probe_state(state_path, probed_sigs,
                          proven_usable_sigs,
@@ -2252,6 +2559,9 @@ def main(argv: Optional[List[str]] = None) -> int:
             "zap_rescue_rounds": rescue_rounds,
             "zap_rescue_probed": rescue_probed,
             "zap_rescue_usable": rescue_usable,
+            "zap_rescue_post_prove_rounds": post_rescue_rounds,
+            "zap_min_proven": ZAP_MIN_PROVEN,
+            "zap_rescue_final_reserve_seconds": rescue_reserve,
             "general_rescue_probed": general_rescue_probed,
             "general_rescue_usable": general_rescue_usable,
             "variant_added": variant_added,
@@ -2266,6 +2576,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             "kaser_failsafe_active": bool(kaser_failsafe),
             "kaser_failsafe_carried": kaser_failsafe_carried,
             "kaser_failsafe_max_age_s": CARRY_MAX_AGE_S,
+            "kaser_proven_total": kaser_proven_total,
             "state_new_ok": state_stats["new_ok"],
             "state_dropped": state_stats["dropped"],
             "state_tests_total": probe_state.get("tests", 0),

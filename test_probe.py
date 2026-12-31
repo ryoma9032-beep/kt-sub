@@ -616,6 +616,59 @@ class ZapSelectionFixTests(unittest.TestCase):
         self.assertEqual(probe.zap_rescue_candidates(nodes, all_sigs, 8,
                                                      resolve=resolve), [])
 
+    def test_post_prove_rescue_trigger_counts_proven_not_candidates(self):
+        # 31 Dec defect: 168 zap candidates -> 51 proven pre-purify,
+        # rescue 0 rounds, cycle 267s/780s. Candidate count must not
+        # suppress rescue; proven under the floor with budget left
+        # must fire.
+        self.assertTrue(probe.zap_rescue_needed(51, 267.0, 780.0, 0))
+        self.assertFalse(probe.zap_rescue_needed(60, 267.0, 780.0, 0))
+        self.assertFalse(probe.zap_rescue_needed(123, 267.0, 780.0, 0))
+        # Rounds exhausted or no room for slice + final-proof reserve.
+        self.assertFalse(probe.zap_rescue_needed(
+            51, 267.0, 780.0, probe.ZAP_RESCUE_ROUNDS))
+        self.assertFalse(probe.zap_rescue_needed(51, 700.0, 780.0, 0))
+        self.assertEqual(probe.ZAP_MIN_PROVEN, 60)
+
+    def test_first_swap_deadline_preserves_rescue_budget(self):
+        # Ample remainder: first proof capped, rescue window survives.
+        d = probe.first_swap_deadline(267.0, 780.0)
+        self.assertLess(d, 780.0 - probe.ZAP_RESCUE_FINAL_RESERVE_S)
+        self.assertGreater(d, 267.0)
+        # Tight remainder: full budget to the proof, no fake rescue.
+        self.assertEqual(probe.first_swap_deadline(700.0, 780.0), 780.0)
+
+    def test_merge_swap_proof_ors_by_identity_and_dedupes(self):
+        def entry(host, sni):
+            return self._entry(
+                "vless://%s@%s:443?security=tls&type=ws&host=%s"
+                "&path=/ws&sni=%s#n" % (UUID, host, sni, sni))
+        a1 = entry("a1.example.net", "front.example.net")
+        a2 = entry("a2.example.net", "front.example.net")  # same identity
+        b = entry("b.example.net", "other.example.net")
+        info = lambda proven, ip=None: {
+            "zap_candidate": True, "cf_fronted": True,
+            "swap_proven": proven, "swap_ip": ip,
+            "swap_latency_ms": 90 if proven else None,
+            "swap_ips": [(ip, 90)] if proven else []}
+        usable, flags, infos, added = probe.merge_swap_proof(
+            [a1, b], [False, True], [info(False), info(True, "104.16.132.229")],
+            [a2, b], [True, False],
+            [info(True, "172.66.40.1"), info(False)])
+        # a2 appended, duplicate b not; a-group proof upgrades a1;
+        # b keeps ⚡ despite the later failed re-probe.
+        self.assertEqual(added, 1)
+        self.assertEqual(len(usable), 3)
+        self.assertEqual(flags, [True, True, True])
+        self.assertEqual(infos[0]["swap_ip"], "172.66.40.1")
+        meta = probe.refresh_swap_meta(
+            {"swap_probed_groups": 3, "swap_skipped_deadline": 0},
+            usable, flags, infos)
+        self.assertEqual(meta["zap_candidates"], 3)
+        self.assertEqual(meta["swap_proven"], 3)
+        self.assertEqual(meta["swap_proven_groups"], 2)
+        self.assertIsNone(meta["zap_zero_reason"])
+
     def test_no_cert_retry_for_zap_class_without_insecure_flag(self):
         # Retired 2026-12-23 on measured evidence: cert_pin usable
         # was 0 in 11 sampled publishes while cert retries burned
@@ -775,7 +828,9 @@ class C10MemoryTests(unittest.TestCase):
         probe.update_probe_state(st,[(k,{"verdict":"usable","latency_ms":900})],now=1000)
         probe.update_probe_state(st,[(k,{"verdict":"failed","stage":"data"})],now=1000+9700)
         sig=probe.node_signature(k)
-        self.assertEqual(probe.carried_kept_entries(st,{sig},now=1000+9700),[])
+        # Permanence (31 Dec): proven Kaser carries every feed even
+        # without the old zero-only fail-safe flag.
+        self.assertEqual(len(probe.carried_kept_entries(st,{sig},now=1000+9700)),1)
         carried=probe.carried_kept_entries(st,{sig},now=1000+9700,kaser_failsafe=True)
         self.assertEqual(len(carried),1)
         self.assertTrue(carried[0]["kaser_failsafe"]); self.assertTrue(carried[0]["node"]["_kaser"])
@@ -784,6 +839,54 @@ class C10MemoryTests(unittest.TestCase):
         old=probe.carried_kept_entries(
             st,{sig},now=1000+probe.CARRY_MAX_AGE_S*100,kaser_failsafe=True)
         self.assertEqual(len(old),1); self.assertTrue(old[0]["kaser_failsafe"])
+    def test_kaser_permanence_variants_and_partial_fresh(self):
+        # 31 Dec defect: feed \u2620\ufe0f7 = 3 bases + 4 swap variants, but
+        # only bases were in kept-state; next all-fail cycle carried
+        # \u2620\ufe0f3. The published set itself must be recorded merge-only
+        # and carried whole, variants included, partial-fresh too.
+        st=probe.load_probe_state("/nonexistent/x.json")
+        bases=[self._n("k%d.example.com"%i,True) for i in range(3)]
+        for b in bases:
+            probe.update_probe_state(st,[(b,{"verdict":"usable","latency_ms":900})],now=1000)
+        entries=[{"node":b,"latency_ms":900} for b in bases]
+        for b,ip in [(bases[0],"104.16.132.229"),(bases[0],"104.20.41.120"),
+                     (bases[1],"172.66.40.1"),(bases[2],"162.159.140.10")]:
+            v=probe.swapped_node(b,ip); v["uri"]=probe.swapped_uri(b,ip); v["_kaser"]=True
+            entries.append({"node":v,"latency_ms":800,"swap_latency_ms":800})
+        self.assertEqual(probe.record_kaser_proven(st,entries,[True]*7,now=1000),7)
+        # Next cycle: every Kaser probed and failed -> carry all 7.
+        probed={probe.node_signature(b) for b in bases}
+        carried=[u for u in probe.carried_kept_entries(st,probed,now=2000)
+                 if u["node"].get("_kaser")]
+        self.assertEqual(len(carried),7)
+        # Partial-fresh: 1 base fresh-usable, caller dedupes it; the
+        # other 6 proven entries must still carry (no shrink).
+        have={probe.node_signature(bases[0])}
+        rest=[u for u in carried if probe.node_signature(u["node"]) not in have]
+        self.assertEqual(len(rest),6)
+        # Merge-only: recording a smaller later set never deletes.
+        self.assertEqual(probe.record_kaser_proven(st,entries[:1],[False],now=3000),7)
+    def test_kaser_proven_seed_from_previous_feed(self):
+        import tempfile,os,base64
+        st=probe.load_probe_state("/nonexistent/x.json")
+        k=self._n("k.example.com",True); plain=self._n("a.example.com")
+        lines=[probe.rename_uri(k,1,900,cdn=True),probe.rename_uri(plain,2,100)]
+        with tempfile.TemporaryDirectory() as d:
+            path=os.path.join(d,"subscription.txt")
+            open(path,"w").write(base64.b64encode("\n".join(lines).encode()).decode())
+            self.assertEqual(probe.seed_kaser_proven_from_subscription(st,path),1)
+            self.assertEqual(probe.seed_kaser_proven_from_subscription(st,path),0)
+        carried=[u for u in probe.carried_kept_entries(st,set(),now=2000)
+                 if u["node"].get("_kaser")]
+        self.assertEqual(len(carried),1)
+    def test_kaser_proven_state_roundtrip(self):
+        import tempfile,os
+        st=probe.load_probe_state("/nonexistent/x.json"); k=self._n("k.example.com",True)
+        probe.record_kaser_proven(st,[{"node":k,"latency_ms":900}],[True],now=1000)
+        with tempfile.TemporaryDirectory() as d:
+            p=os.path.join(d,"s.json"); probe.save_probe_state(p,set(),set(),5,state=st)
+            st2=probe.load_probe_state(p)
+            self.assertEqual(len(st2["kaser_proven"]),1)
     def test_kaser_failsafe_never_carries_non_kaser_probed(self):
         st=probe.load_probe_state("/nonexistent/x.json"); n=self._n()
         probe.update_probe_state(st,[(n,{"verdict":"usable","latency_ms":100})],now=1000)
