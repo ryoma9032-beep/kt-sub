@@ -739,6 +739,30 @@ def zap_rescue_needed(proven: int, now: float, overall_deadline_ts: float,
             and now < overall_deadline_ts - reserve_s)
 
 
+def publishable_zap_count(usable, flags, swap_infos) -> int:
+    """⚡ entries that will survive the 0.7s purification, i.e. the
+    count Omar actually receives. 1 Jan defect: 60 swap-proven
+    pre-purification met the rescue floor exactly, rescue ran 0
+    rounds, and purification then published only 12 ⚡. The rescue
+    floor must be measured on publishable ⚡ (fastest proven config
+    <= MAX_PUBLISHED_LATENCY_MS, Kaser exempt), never on raw
+    pre-purification proof."""
+    count = 0
+    for i, entry in enumerate(usable):
+        if i >= len(flags) or not flags[i]:
+            continue
+        if entry["node"].get("_kaser"):
+            count += 1
+            continue
+        swap_lat = (swap_infos[i].get("swap_latency_ms")
+                    if i < len(swap_infos) else None)
+        lats = [x for x in (entry.get("latency_ms"), swap_lat)
+                if x is not None]
+        if lats and min(lats) <= MAX_PUBLISHED_LATENCY_MS:
+            count += 1
+    return count
+
+
 def first_swap_deadline(now: float, overall_deadline_ts: float,
                         reserve_s: float = ZAP_RESCUE_FINAL_RESERVE_S) -> float:
     """Deadline for the first prove_zap pass. When the remaining
@@ -2432,9 +2456,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     # the new entries, and merges proof by swap identity.
     post_rescue_rounds = 0
     outcomes_mark = len(outcomes)
-    while zap_rescue_needed(sum(1 for f in flags if f), time.time(),
-                            overall_deadline_ts, post_rescue_rounds,
-                            rescue_reserve):
+    while zap_rescue_needed(
+            publishable_zap_count(usable, flags, swap_infos),
+            time.time(), overall_deadline_ts, post_rescue_rounds,
+            rescue_reserve):
         batch = zap_rescue_candidates(candidates, probed_sigs,
                                       ZAP_RESCUE_CAP,
                                       state=probe_state, seed=cycle_seed)
@@ -2448,7 +2473,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         rescue_rounds += 1
         rescue_probed += len(batch)
         rescue_usable += len(sink)
-        proven_before = sum(1 for f in flags if f)
+        proven_before = publishable_zap_count(usable, flags, swap_infos)
         if sink:
             nflags, ninfos, nmeta = prove_zap(
                 sink, xray_bin=args.xray, timeout=args.timeout,
@@ -2466,11 +2491,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             swap_meta = refresh_swap_meta(swap_meta, usable, flags,
                                           swap_infos)
         print("zap post-proof rescue round %d: probed +%d, usable +%d, "
-              "proven ⚡ %d -> %d (floor %d)"
+              "publishable ⚡ %d -> %d (floor %d)"
               % (post_rescue_rounds, len(batch), len(sink),
-                 proven_before, sum(1 for f in flags if f),
+                 proven_before,
+                 publishable_zap_count(usable, flags, swap_infos),
                  ZAP_MIN_PROVEN))
-        if (sum(1 for f in flags if f) <= proven_before
+        if (publishable_zap_count(usable, flags, swap_infos)
+                <= proven_before
                 and len(sink) <= max(1, len(batch) // 400)):
             print("zap post-proof rescue low yield; stopping")
             break

@@ -630,6 +630,30 @@ class ZapSelectionFixTests(unittest.TestCase):
         self.assertFalse(probe.zap_rescue_needed(51, 700.0, 780.0, 0))
         self.assertEqual(probe.ZAP_MIN_PROVEN, 60)
 
+    def test_rescue_floor_counts_publishable_not_pre_purification(self):
+        # 1 Jan defect: 60 swap-proven pre-purification met the floor,
+        # rescue ran 0 rounds, purification published only 12 ⚡.
+        usable, flags, infos = [], [], []
+        for i in range(60):
+            lat = 100 if i < 12 else 900
+            usable.append({"node": {}, "latency_ms": lat})
+            flags.append(True)
+            infos.append({"swap_latency_ms": lat})
+        self.assertEqual(
+            probe.publishable_zap_count(usable, flags, infos), 12)
+        self.assertTrue(probe.zap_rescue_needed(
+            probe.publishable_zap_count(usable, flags, infos),
+            267.0, 780.0, 0))
+        # Fast swapped config counts; Kaser is speed-exempt.
+        usable.append({"node": {}, "latency_ms": 900})
+        flags.append(True)
+        infos.append({"swap_latency_ms": 200})
+        usable.append({"node": {"_kaser": True}, "latency_ms": 5000})
+        flags.append(True)
+        infos.append({"swap_latency_ms": None})
+        self.assertEqual(
+            probe.publishable_zap_count(usable, flags, infos), 14)
+
     def test_first_swap_deadline_preserves_rescue_budget(self):
         # Ample remainder: first proof capped, rescue window survives.
         d = probe.first_swap_deadline(267.0, 780.0)
