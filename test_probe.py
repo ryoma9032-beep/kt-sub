@@ -1124,24 +1124,32 @@ class EgyptMeasureTest(unittest.TestCase):
             return 45
         stats = probe.egypt_measure_entries(
             usable, flags=[True, True, True],
-            swap_infos=[{"swap_ip": "104.20.41.120"}] * 3,
+            swap_infos=[{"swap_ip": "104.20.41.120",
+                         "swap_latency_ms": 200}] * 3,
             measure_fn=fake)
-        self.assertEqual(seen, ["104.20.41.120"])  # swapped addr, no Kaser
-        self.assertEqual(usable[0]["egypt_est_ms"], 345)
-        self.assertEqual(probe.display_latency_ms(usable[0]), 345)
+        # Original + swapped configs measured; Kaser never sent.
+        self.assertEqual(sorted(seen), ["104.20.41.120", "a.example.com"])
+        self.assertNotIn("kas.example.com", seen)
+        self.assertEqual(usable[0]["egypt_est_ms"], 245)
+        self.assertEqual(probe.display_latency_ms(usable[0]), 245)
         self.assertEqual(usable[0]["latency_source"],
                          "egypt_tcp+runner_data_estimate")
         self.assertNotIn("egypt_est_ms", usable[2])
         self.assertEqual(stats["measured"], 2)
 
-    def test_egypt_failure_falls_back_labelled(self):
+    def test_egypt_failure_no_fallback_gate_drops(self):
         usable = [self._e("a.example.com", 300)]
         stats = probe.egypt_measure_entries(
             usable, flags=[True], swap_infos=[{}],
             measure_fn=lambda h, p: None)
-        self.assertEqual(probe.display_latency_ms(usable[0]), 300)
-        self.assertEqual(usable[0]["latency_source"], "runner_data")
+        self.assertNotIn("egypt_est_ms", usable[0])
+        self.assertEqual(usable[0]["latency_source"], "egypt_unmeasured")
         self.assertEqual(stats["failed"], 1)
+        out, _f, _i, pstats = probe.purify_and_rank(
+            usable, [True], [{}], now=10000, require_egypt=True)
+        self.assertEqual(out, [])
+        self.assertEqual(pstats["quality_dropped_egypt_unmeasured"], 1)
+        self.assertEqual(pstats["quality_dropped_egypt_unmeasured_zap"], 1)
 
     def test_purify_filters_on_egypt_estimate(self):
         e = self._e("a.example.com", 680)
@@ -1203,14 +1211,45 @@ class EgyptMeasureTest(unittest.TestCase):
         self.assertEqual(r["swap_proven_before_purification"], 101)
 
 
-class EgyptZapOnlyTest(unittest.TestCase):
-    def test_non_zap_not_measured(self):
-        node = {"scheme": "vless", "host": "a.example.com", "port": 443,
-                "uri": "vless://u@a.example.com:443?security=tls#x"}
-        usable = [{"node": node, "latency_ms": 300}]
+class EgyptGateAllTest(unittest.TestCase):
+    def _e(self, host, lat=300, kaser=False):
+        node = {"scheme": "vless", "host": host, "port": 443,
+                "uri": "vless://u@%s:443?security=tls#x" % host}
+        if kaser:
+            node["_kaser"] = True
+        return {"node": node, "latency_ms": lat}
+
+    def test_non_zap_measured_from_egypt(self):
+        usable = [self._e("a.example.com")]
         seen = []
-        probe.egypt_measure_entries(
+        stats = probe.egypt_measure_entries(
             usable, flags=[False], swap_infos=[{}],
             measure_fn=lambda h, p: seen.append(h) or 40)
+        self.assertEqual(seen, ["a.example.com"])
+        self.assertEqual(usable[0]["egypt_est_ms"], 340)
+        self.assertEqual(stats["non_zap_measured"], 1)
+        out, _f, _i, _s = probe.purify_and_rank(
+            usable, [False], [{}], now=10000, require_egypt=True)
+        self.assertEqual(len(out), 1)
+
+    def test_kaser_exempt_from_gate_and_never_sent(self):
+        usable = [self._e("kas.example.com", 5000, kaser=True)]
+        seen = []
+        probe.egypt_measure_entries(
+            usable, flags=[True], swap_infos=[{}],
+            measure_fn=lambda h, p: seen.append(h) or 40)
         self.assertEqual(seen, [])
-        self.assertEqual(usable[0]["latency_source"], "runner_data_non_zap")
+        out, _f, _i, _s = probe.purify_and_rank(
+            usable, [True], [{}], now=10000, require_egypt=True)
+        self.assertEqual(len(out), 1)
+
+    def test_cap_measures_zap_first(self):
+        usable = [self._e("fast.example.com", 100),
+                  self._e("zap.example.com", 400)]
+        seen = []
+        stats = probe.egypt_measure_entries(
+            usable, flags=[False, True], swap_infos=[{}, {}], cap=1,
+            measure_fn=lambda h, p: seen.append(h) or 40)
+        self.assertEqual(seen, ["zap.example.com"])
+        self.assertEqual(stats["zap_measured"], 1)
+        self.assertEqual(stats["skipped_cap"], 1)

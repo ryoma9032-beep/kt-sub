@@ -55,7 +55,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
-VERSION = "1.4.1"
+VERSION = "1.4.2"
 ACTIVE_SCHEMES = ("vless", "vmess", "trojan")
 TEST_HOST = "cp.cloudflare.com"
 TEST_PORT = 80
@@ -744,9 +744,12 @@ def publishable_zap_count(usable, flags, swap_infos) -> int:
     count Omar actually receives. 1 Jan defect: 60 swap-proven
     pre-purification met the rescue floor exactly, rescue ran 0
     rounds, and purification then published only 12 ⚡. The rescue
-    floor must be measured on publishable ⚡ (fastest proven config
-    <= MAX_PUBLISHED_LATENCY_MS, Kaser exempt), never on raw
-    pre-purification proof."""
+    floor must be measured on publishable ⚡, never on raw
+    pre-purification proof. Since 2 Jan the published speed adds
+    the Egypt TCP leg, so the rescue count reserves 150ms for it
+    (fastest proven config <= 700-150, Kaser exempt); counting at
+    the full 700 would re-create the 60->12 collapse at the Egypt
+    gate instead of purification."""
     count = 0
     for i, entry in enumerate(usable):
         if i >= len(flags) or not flags[i]:
@@ -758,7 +761,7 @@ def publishable_zap_count(usable, flags, swap_infos) -> int:
                     if i < len(swap_infos) else None)
         lats = [x for x in (entry.get("latency_ms"), swap_lat)
                 if x is not None]
-        if lats and min(lats) <= MAX_PUBLISHED_LATENCY_MS:
+        if lats and min(lats) <= MAX_PUBLISHED_LATENCY_MS - 150:
             count += 1
     return count
 
@@ -982,17 +985,21 @@ MAX_PUBLISHED_PER_PROTOCOL = 300    # quality-first cap; Kaser exempt
 # anything above 700ms is not published. Kaser is exempt. ⚡ meaning
 # is unchanged: data-proven address swap only.
 MAX_PUBLISHED_LATENCY_MS = 700
-# Omar order (30 Dec): measure speed as Egypt sees it. latency_ms is the
-# runner-side through-node data RTT; the user-side leg (Egypt -> node)
-# is measured for real by a Globalping probe physically in Egypt
-# (TCP connect timing, http measurement). egypt_est_ms = egypt_tcp_ms +
-# latency_ms is an ESTIMATE of Egypt through-latency, labelled as such
-# in results.json (latency_source); it is never presented as a direct
-# Egypt through-node measurement. Kaser endpoints are never sent to
-# the third party (exempt from the speed cap anyway). Any failure
-# (429/no probe/timeout) falls back to runner latency, source-labelled.
-EGYPT_MEASURE_CAP = 200          # unique endpoints; unauth limit 250/h/IP
-EGYPT_MEASURE_DEADLINE_S = 150
+# Omar order (30 Dec, sharpened 2 Jan): the search must be judged
+# from Egypt. Candidate data-proof still runs on the GitHub runner
+# (hosted runners are not in Egypt and Globalping cannot run Xray),
+# so Egypt is a hard publication gate, not a label: EVERY non-Kaser
+# finalist (⚡ and non-⚡) must have a real Egypt-probe TCP leg
+# (Globalping, country EG) for a data-proven config, and its name /
+# 0.7s purification speed is egypt_tcp_ms + that config's runner
+# data RTT -- an ESTIMATE, labelled as such, never a direct Egypt
+# through-node measurement. No Egypt leg = not published; there is
+# no runner-latency fallback. Kaser endpoints are never sent to the
+# third party and stay exempt (permanence rule). True Egypt-origin
+# data-proof needs an Egypt self-hosted runner/egress.
+EGYPT_MEASURE_CAP = 240          # unique endpoints; unauth limit 250/h/IP
+EGYPT_MEASURE_CAP_AUTH = 480     # authenticated limit 500/h
+EGYPT_MEASURE_DEADLINE_S = 180
 GLOBALPING_API = "https://api.globalping.io/v1/measurements"
 
 def display_latency_ms(entry: dict):
@@ -1051,37 +1058,61 @@ def _globalping_egypt_tcp(host: str, port: int, timeout: float = 20.0):
     return None
 
 def egypt_measure_entries(usable, flags=None, swap_infos=None,
-                          cap: int = EGYPT_MEASURE_CAP,
+                          cap: int = None,
                           deadline_s: float = EGYPT_MEASURE_DEADLINE_S,
                           measure_fn=None) -> dict:
-    """Attach egypt_tcp_ms/egypt_est_ms/latency_source to ⚡
-    address-swap entries only (Omar 30 Dec: Egypt measurement from
-    the address-changing servers specifically), measured against the
-    swapped address itself. Non-⚡ and Kaser keep runner latency."""
+    """Egypt gate for EVERY non-Kaser finalist (2 Jan): attach
+    egypt_tcp_ms/egypt_est_ms only from a real EG-probe TCP leg.
+    ⚡ entries measure both data-proven configs (original address
+    and swapped address) and keep the faster Egypt estimate;
+    non-⚡ measure their original address. ⚡ endpoints are
+    measured first under the provider cap, then fastest non-⚡.
+    Kaser is never sent to the third party. Unmeasured entries
+    keep no egypt_est_ms and purify(require_egypt=True) drops
+    them -- no runner-latency fallback."""
+    if cap is None:
+        cap = (EGYPT_MEASURE_CAP_AUTH
+               if os.environ.get("GLOBALPING_TOKEN", "").strip()
+               else EGYPT_MEASURE_CAP)
     stats = {"provider": "globalping", "probe_country": "EG",
-             "method": "egypt_tcp_plus_runner_data_estimate",
+             "method": "egypt_gate_all_non_kaser_tcp_plus_runner_data_estimate",
              "measured": 0, "failed": 0, "skipped_cap": 0,
-             "unique_endpoints": 0}
+             "unique_endpoints": 0, "cap": cap,
+             "zap_measured": 0, "non_zap_measured": 0,
+             "kaser_exempt": 0}
     if os.environ.get("KT_EGYPT_MEASURE", "1") == "0":
         stats["disabled"] = True
         return stats
     measure_fn = measure_fn or _globalping_egypt_tcp
+    # endpoint -> [(entry_index, base_latency_ms, kind)]
     endpoints = {}
-    order = sorted(range(len(usable)),
-                   key=lambda i: usable[i].get("latency_ms") or 10**9)
-    for i in order:
+    def order_key(i):
+        zap = bool(flags[i]) if flags is not None and i < len(flags) else False
+        return (0 if zap else 1, usable[i].get("latency_ms") or 10**9)
+    for i in sorted(range(len(usable)), key=order_key):
         entry = usable[i]; node = entry["node"]
+        entry.pop("egypt_est_ms", None); entry.pop("egypt_tcp_ms", None)
         if node.get("_kaser"):
             entry["latency_source"] = "runner_data_kaser_exempt"
+            entry["egypt_measured"] = False
+            stats["kaser_exempt"] += 1
             continue
-        if flags is not None and not flags[i]:
-            entry["latency_source"] = "runner_data_non_zap"
-            continue
-        swap_ip = (swap_infos[i].get("swap_ip")
-                   if swap_infos and i < len(swap_infos) else None)
-        target = swap_ip or node.get("host", "")
-        key = (target, int(node.get("port") or 443))
-        endpoints.setdefault(key, []).append(entry)
+        port = int(node.get("port") or 443)
+        configs = []
+        if entry.get("latency_ms") is not None and node.get("host"):
+            configs.append((node["host"], port,
+                            int(entry["latency_ms"]), "original"))
+        info = swap_infos[i] if swap_infos and i < len(swap_infos) else {}
+        zap = bool(flags[i]) if flags is not None and i < len(flags) else False
+        if zap and info.get("swap_ip"):
+            swap_lat = info.get("swap_latency_ms",
+                                entry.get("swap_latency_ms"))
+            if swap_lat is not None:
+                configs.append((info["swap_ip"], port,
+                                int(swap_lat), "swapped"))
+        entry["_egypt_configs"] = configs
+        for host, prt, base, kind in configs:
+            endpoints.setdefault((host, prt), []).append((i, base, kind))
     stats["unique_endpoints"] = len(endpoints)
     keys = list(endpoints)[:cap]
     stats["skipped_cap"] = len(endpoints) - len(keys)
@@ -1092,29 +1123,38 @@ def egypt_measure_entries(usable, flags=None, swap_infos=None,
             return key, measure_fn(key[0], key[1])
         except Exception:
             return key, None
-    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         futs = [pool.submit(one, k) for k in keys]
         for fut in concurrent.futures.as_completed(futs):
             if time.time() - started > deadline_s:
                 break
             key, tcp = fut.result()
             results[key] = tcp
-    for key, entries in endpoints.items():
-        tcp = results.get(key)
-        for entry in entries:
-            # Base on the fastest proven config (original or swapped),
-            # matching display_latency_ms; swap-only base re-dropped
-            # fast-original ⚡ groups at the Egypt stage.
-            base_lat = display_latency_ms(entry)
-            if tcp is not None and base_lat is not None:
-                entry["egypt_tcp_ms"] = tcp
-                entry["egypt_base_ms"] = int(base_lat)
-                entry["egypt_est_ms"] = int(base_lat) + int(tcp)
-                entry["latency_source"] = "egypt_tcp+runner_data_estimate"
-                stats["measured"] += 1
-            else:
-                entry["latency_source"] = "runner_data"
-                stats["failed"] += 1
+    for i, entry in enumerate(usable):
+        if entry["node"].get("_kaser"):
+            continue
+        best = None
+        for host, prt, base, kind in entry.pop("_egypt_configs", []):
+            tcp = results.get((host, prt))
+            if tcp is None:
+                continue
+            est = int(base) + int(tcp)
+            if best is None or est < best[0]:
+                best = (est, int(tcp), int(base), kind)
+        zap = bool(flags[i]) if flags is not None and i < len(flags) else False
+        if best is not None:
+            entry["egypt_est_ms"] = best[0]
+            entry["egypt_tcp_ms"] = best[1]
+            entry["egypt_base_ms"] = best[2]
+            entry["egypt_config"] = best[3]
+            entry["egypt_measured"] = True
+            entry["latency_source"] = "egypt_tcp+runner_data_estimate"
+            stats["measured"] += 1
+            stats["zap_measured" if zap else "non_zap_measured"] += 1
+        else:
+            entry["egypt_measured"] = False
+            entry["latency_source"] = "egypt_unmeasured"
+            stats["failed"] += 1
     return stats
 
 def _state_rank(node: dict, state: Optional[dict]) -> int:
@@ -1410,7 +1450,8 @@ def quality_profile(entry: dict, state: Optional[dict] = None,
             "age_s": age, "carried": carried,
             "quality_class": qclass, "quality_tier": tier}
 
-def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
+def purify_and_rank(usable, flags, swap_infos, state=None, now=None,
+                    require_egypt=False):
     """Omar order: only data-proven working nodes publish. Lead with
     Kaser ☠️⚡, then ⚡, then Kaser ☠️, then the rest; inside each,
     elite/proven history before one-shot fresh, Wilson stability,
@@ -1440,10 +1481,17 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
     rows.sort()
     out_u, out_f, out_i, counts = [], [], [], {}
     dropped_cap = 0; dropped_speed = 0; dropped_speed_zap = 0
+    dropped_egypt = 0; dropped_egypt_zap = 0
     tiers: Dict[str, int] = {}
     for _key, i in rows:
         entry = usable[i]; scheme = entry["node"]["scheme"]
         if not entry["node"].get("_kaser"):
+            if require_egypt and entry.get("egypt_est_ms") is None:
+                # Egypt gate (2 Jan): no EG-probe leg, no publish.
+                dropped_egypt += 1
+                if flags[i]:
+                    dropped_egypt_zap += 1
+                continue
             lat = display_latency_ms(entry)
             if lat is None or lat > MAX_PUBLISHED_LATENCY_MS:
                 dropped_speed += 1
@@ -1458,6 +1506,9 @@ def purify_and_rank(usable, flags, swap_infos, state=None, now=None):
     stats = {"quality_tiers": tiers, "quality_dropped_cap": dropped_cap,
              "quality_dropped_speed": dropped_speed,
              "quality_dropped_speed_zap": dropped_speed_zap,
+             "quality_dropped_egypt_unmeasured": dropped_egypt,
+             "quality_dropped_egypt_unmeasured_zap": dropped_egypt_zap,
+             "egypt_gate_required": bool(require_egypt),
              "zap_published_after_purify": sum(1 for f in out_f if f),
              "quality_criteria": {
                  "max_published_latency_ms_non_kaser": MAX_PUBLISHED_LATENCY_MS,
@@ -2532,13 +2583,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     proven_usable_sigs = {node_signature(u["node"]) for u in usable}
     usable, flags, swap_infos, variant_added = expand_swap_variants(
         usable, flags, swap_infos)
-    # Egypt-side leg (Omar 30 Dec): real Egypt probe TCP timing added
-    # to runner data RTT; final purify ranks/filters on that estimate.
+    # Egypt gate (Omar 2 Jan): every non-Kaser finalist needs a
+    # real EG-probe leg; final purify drops the unmeasured instead
+    # of falling back to runner latency. If the Egypt provider is
+    # wholly down, abort the cycle and keep the previous feed --
+    # publishing a runner-judged feed is the defect Omar named.
     egypt_stats = egypt_measure_entries(usable, flags=flags,
                                         swap_infos=swap_infos)
     print("egypt measure: %s" % egypt_stats)
+    non_kaser = sum(1 for u in usable if not u["node"].get("_kaser"))
+    if non_kaser and not egypt_stats.get("measured"):
+        print("::error::Egypt gate measured 0/%d non-Kaser finalists; "
+              "aborting cycle, previous feed preserved" % non_kaser)
+        return 3
     usable, flags, swap_infos, quality_stats = purify_and_rank(
-        usable, flags, swap_infos, state=probe_state)
+        usable, flags, swap_infos, state=probe_state,
+        require_egypt=True)
     kaser_proven_total = record_kaser_proven(probe_state, usable, flags)
     try:
         save_probe_state(state_path, probed_sigs,
