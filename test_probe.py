@@ -903,6 +903,22 @@ class C10MemoryTests(unittest.TestCase):
         carried=[u for u in probe.carried_kept_entries(st,set(),now=2000)
                  if u["node"].get("_kaser")]
         self.assertEqual(len(carried),1)
+
+    def test_kaser_permanent_zap_restored_not_stripped(self):
+        # Omar 2 Jan: kaser_proven zap=True x8 but feed showed
+        # only 4 zap: naming used this-cycle flags only.
+        st=probe.load_probe_state("/nonexistent/x.json")
+        k=self._n("k.example.com",True); plain=self._n("a.example.com")
+        probe.record_kaser_proven(st,[{"node":k,"latency_ms":900}],[True],now=1000)
+        usable=[{"node":k},{"node":plain}]
+        flags,restored=probe.apply_permanent_kaser_zap(
+            st,usable,[False,False],[{},{}])
+        self.assertEqual(flags,[True,False]); self.assertEqual(restored,1)
+        # Swap variant of same identity also restored.
+        v=probe.swapped_node(k,"104.16.132.229"); v["_kaser"]=True
+        flags2,restored2=probe.apply_permanent_kaser_zap(
+            st,[{"node":v}],[False],[{}])
+        self.assertEqual(flags2,[True]); self.assertEqual(restored2,1)
     def test_kaser_proven_state_roundtrip(self):
         import tempfile,os
         st=probe.load_probe_state("/nonexistent/x.json"); k=self._n("k.example.com",True)

@@ -1293,6 +1293,49 @@ def record_kaser_proven(state: dict, usable, flags=None,
     return len(proven)
 
 
+def apply_permanent_kaser_zap(state: dict, usable, flags, swap_infos):
+    """Restore \u26a1 for Kaser entries already data-proven address-
+    swappable in an earlier cycle (Omar 2 Jan: Kaser servers that
+    accept address change were published without the power mark).
+
+    Defect: kaser_proven recorded zap=True merge-only (8 entries)
+    but naming used only this cycle's prove_zap flags, so a cycle
+    where the runner could not re-prove the swap published only
+    4 \u2620\ufe0f\u26a1 of 11 \u2620\ufe0f. Kaser permanence is merge-only for the
+    servers AND their proven mark: once a swap returned real data
+    (204), the mark is never stripped by a later runner failure.
+    Proof covers the whole swap-identity group (base + variants
+    produce the identical swapped config). Non-Kaser unchanged:
+    \u26a1 still re-earned every cycle. Kaser is never sent to a
+    third party; this reads only local recorded proof.
+    Returns (flags, restored_count)."""
+    proven_sigs = set()
+    proven_groups = set()
+    for sig, h in (state.get("kaser_proven") or {}).items():
+        if not h.get("zap"):
+            continue
+        proven_sigs.add(sig)
+        node = parse_uri(h.get("uri", ""))
+        if node is not None:
+            proven_groups.add(swap_identity(node))
+    if not proven_sigs:
+        return flags, 0
+    out = list(flags)
+    restored = 0
+    for i, entry in enumerate(usable):
+        node = entry["node"]
+        if out[i] or not node.get("_kaser"):
+            continue
+        if (node_signature(node) in proven_sigs
+                or swap_identity(node) in proven_groups):
+            out[i] = True
+            restored += 1
+            if i < len(swap_infos):
+                swap_infos[i]["swap_proven"] = True
+                swap_infos[i]["kaser_zap_restored_permanent"] = True
+    return out, restored
+
+
 def seed_kaser_proven_from_subscription(state: dict, path: str) -> int:
     """Seed the permanent Kaser set from the previous published feed
     (subscription.txt in the checkout, before this cycle overwrites
@@ -1320,6 +1363,11 @@ def seed_kaser_proven_from_subscription(state: dict, path: str) -> int:
             continue
         sig = node_signature(node)
         if sig in proven:
+            # Merge-only also for the mark: a previous feed that
+            # carried \u2620\ufe0f\u26a1 is data-proven address-swap evidence;
+            # state loss/rebuild must never strip it.
+            if "\u26a1" in name:
+                proven[sig]["zap"] = True
             continue
         proven[sig] = {"uri": uri, "scheme": node["scheme"], "first": 0,
                        "zap": "\u26a1" in name, "lat": None,
@@ -1345,8 +1393,9 @@ def carried_kept_entries(state: dict, probed_sigs, now: Optional[int] = None,
     bases plus the recorded published set (kaser_proven, variants
     included) -- is carried every feed regardless of this cycle's
     probe outcome, with NO freshness limit; fresh usable entries
-    dedupe against the carry in the caller. \u26a1 is still re-earned
-    by prove_zap this cycle, never carried as a mark. Non-Kaser
+    dedupe against the carry in the caller. A Kaser \u26a1 once
+    data-proven is permanent merge-only too (apply_permanent_
+    kaser_zap); non-Kaser \u26a1 is re-earned every cycle. Non-Kaser
     keeps the 6h bound."""
     now = now or int(time.time())
     out = []
@@ -2575,6 +2624,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         swap_meta = refresh_swap_meta(swap_meta, usable, flags,
                                       swap_infos)
     swap_seconds = round(time.time() - swap_started, 1)
+    # Kaser permanent \u26a1: recorded data-proven swap mark is
+    # merge-only like the servers themselves; a runner cycle that
+    # cannot re-prove it must not strip the power mark (Omar 2 Jan).
+    flags, kaser_zap_restored = apply_permanent_kaser_zap(
+        probe_state, usable, flags, swap_infos)
+    if kaser_zap_restored:
+        print("kaser permanent zap restored: %d" % kaser_zap_restored)
     # Purified order (Omar 29 Dec): proven working only; Kaser
     # ☠️⚡ > ⚡ > Kaser ☠️ > rest, elite/proven history before
     # one-shot fresh, Wilson stability, latency, freshness.
